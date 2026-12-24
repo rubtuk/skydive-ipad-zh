@@ -1,0 +1,14 @@
+# Modified for the rubtuk iPadOS adaptation (2026); see MODIFICATIONS.md.
+name: Validate embedded tunnel
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tunnel:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: swift test
+      - run: bash Scripts/build-embedded-tunnel.sh

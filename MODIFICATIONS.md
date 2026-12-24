@@ -1,0 +1,93 @@
+# Modification notices / 修改记录
+
+Original iOS client: JuanQuenga; Chinese upstream: wznyun; base SDK: Raynan Wuyep and contributors. This is a modified derivative maintained by rubtuk (2026). Based on wznyun main e08ee0d9a1d5be81bbca144b2b02b9d2ee6ab5ff. All entries below are modified, added or removed relative to that baseline. Some files are hash-pinned patches, structured data or generated art; this notice identifies those files without changing required content. The public snapshot also removes private handoff documents, private-only CI and third-party branding and replaces it with independent geometric artwork.
+
+- **modified** `.github/workflows/tunnel.yml`
+- **modified** `.github/workflows/validate.yml`
+- **added** `AGENTS.md`
+- **modified** `Config/Activity.plist`
+- **modified** `Config/Info.plist`
+- **added** `Docs/Codex-Handoff.md`
+- **added** `Docs/iPad-ZH.md`
+- **removed** `Examples/CellUseDemo/AgentRunnerPanel.swift`
+- **modified** `Examples/CellUseDemo/AudioHealth.swift`
+- **added** `Examples/CellUseDemo/CallConversation.swift`
+- **added** `Examples/CellUseDemo/CallOverlay.swift`
+- **added** `Examples/CellUseDemo/CaptionPCM.h`
+- **added** `Examples/CellUseDemo/ControlLab.swift`
+- **added** `Examples/CellUseDemo/ControlTrace.swift`
+- **added** `Examples/CellUseDemo/FrameSample.swift`
+- **modified** `Examples/CellUseDemo/GlideAccount.swift`
+- **modified** `Examples/CellUseDemo/GlideAgent.swift`
+- **modified** `Examples/CellUseDemo/GlideCommands.swift`
+- **modified** `Examples/CellUseDemo/GlideDiagnostics.swift`
+- **modified** `Examples/CellUseDemo/GlideHome.swift`
+- **modified** `Examples/CellUseDemo/GlideLive.swift`
+- **modified** `Examples/CellUseDemo/GlideReconnect.swift`
+- **added** `Examples/CellUseDemo/GlideScreenGeometry.swift`
+- **added** `Examples/CellUseDemo/GlideVideo.swift`
+- **added** `Examples/CellUseDemo/ImageEdit.swift`
+- **added** `Examples/CellUseDemo/LocalCaptions.swift`
+- **modified** `Examples/CellUseDemo/MicrophoneCheck.swift`
+- **modified** `Examples/CellUseDemo/PhoneSetup.swift`
+- **modified** `Examples/CellUseDemo/ProbeModel.swift`
+- **modified** `Examples/CellUseDemo/ProbeTargetControl.swift`
+- **modified** `Examples/CellUseDemo/ReplyInbox.swift`
+- **removed** `Examples/CellUseDemo/SequencePanel.swift`
+- **modified** `Examples/CellUseDemo/SessionActivity.swift`
+- **modified** `Examples/CellUseDemo/SkydiveAudio.h`
+- **modified** `Examples/CellUseDemo/SkydiveAudio.m`
+- **modified** `Examples/CellUseDemo/SkydiveBridge.h`
+- **modified** `Examples/CellUseDemo/SkydiveRenderer.swift`
+- **removed** `Examples/CellUseDemo/TargetPicker.swift`
+- **modified** `Examples/SharedBrand/SessionNote.swift`
+- **modified** `Examples/SharedBrand/SkydiveAttributes.swift`
+- **modified** `Examples/SkydiveActivity/SkydiveWidget.swift`
+- **modified** `Patches/devicehub-media-diagnostics.patch`
+- **added** `Patches/dvt-reassembly-tests.rs`
+- **added** `Patches/dvt-reassembly.rs`
+- **added** `Patches/dvt-request-metrics.rs`
+- **added** `Patches/orientation-sample.rs`
+- **modified** `Patches/png-input-loop.rs`
+- **modified** `Patches/quick-launch.rs`
+- **added** `Patches/tunnel-receive-tests.rs`
+- **added** `Patches/tunnel-receive.rs`
+- **added** `Patches/video-orientation.rs`
+- **modified** `README.md`
+- **modified** `Scripts/build-glide-pairing.sh`
+- **modified** `Scripts/build-macos.sh`
+- **added** `Scripts/enable-dvt-metrics.py`
+- **added** `Scripts/enable-dvt-reassembly.py`
+- **modified** `Scripts/enable-quick-launch.py`
+- **added** `Scripts/enable-tunnel-receive.py`
+- **added** `Scripts/enable-video-capture.py`
+- **modified** `Scripts/generate-probe-patch.py`
+- **added** `Scripts/glide-simulator.py`
+- **modified** `Scripts/package-unsigned.py`
+- **modified** `Scripts/test-audio.sh`
+- **added** `Scripts/test-captions.sh`
+- **modified** `Scripts/test-diagnostics.sh`
+- **modified** `Scripts/test-glass.sh`
+- **added** `Scripts/test-glide-simulator.py`
+- **modified** `Scripts/test-glide.sh`
+- **added** `Scripts/test-ipad.sh`
+- **added** `Scripts/test-landscape.sh`
+- **modified** `Scripts/test-live.sh`
+- **modified** `Scripts/test-reconnect.sh`
+- **modified** `Scripts/test-renderer.sh`
+- **added** `Scripts/test-session.sh`
+- **added** `Tests/iPad/ImageEditTests.swift`
+- **added** `Tests/iPad/OverlayTests.swift`
+- **added** `Tests/iPad/SpeechTests.swift`
+- **modified** `codemagic.yaml`
+- **modified** `dependencies.json`
+- **modified** `project.yml`
+- **public snapshot changed/removed** `NOTICE`
+- **public snapshot changed/removed** `THIRD_PARTY_NOTICES.md`
+- **public snapshot changed/removed** `MODIFICATIONS.md`
+- **public snapshot changed/removed** `Examples/CellUseDemo/SkydiveGlass.swift`
+- **public snapshot changed/removed** `Examples/CellUseDemo/App.xcassets/AppIcon.appiconset/Skydive.png`
+- **public snapshot changed/removed** `Examples/CellUseDemo/SkydiveHero.png`
+- **public snapshot changed/removed** `Examples/SharedBrand/Brand.xcassets/SkydiveIcon.imageset/Icon.png`
+- **public snapshot changed/removed** `Examples/SharedBrand/Brand.xcassets/SkydiveMark.imageset/SkydiveMark.svg`
+- **public snapshot changed/removed** `Docs/Brand/skydive.webp`

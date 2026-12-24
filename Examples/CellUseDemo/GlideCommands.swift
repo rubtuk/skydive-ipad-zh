@@ -1,0 +1,406 @@
+// Modified for the rubtuk iPadOS adaptation (2026); see MODIFICATIONS.md.
+import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
+import CellUse
+
+struct GlideCursor {
+    let video: GlideVideo
+    var width: Int { video.width }
+    var height: Int { video.height }
+
+    init(video: GlideVideo) { self.video = video }
+    init(width: Int, height: Int) { self.init(video:GlideVideo(width:width,height:height)) }
+    mutating func reset() { self = Self(video:video) }
+
+    // Keep both the original system-edge exclusion and the fitted image bounds.
+    private func safePoint(_ x: Double, _ y: Double) throws -> CGPoint {
+        guard (0.055...0.95).contains(y/Double(height)),
+              let p = video.normalized(x:x,y:y), (0.055...0.95).contains(p.y) else {
+            throw GlideError("触摸超出应用区域。")
+        }
+        return p
+    }
+
+    private(set) var tapCount = 1
+    var x: Double?
+    var y: Double?
+    private(set) var dragStart: CGPoint?
+
+    var isVerticalDrag: Bool {
+        guard let start = dragStart, let x, let y else { return false }
+        return abs(y - start.y) > abs(x - start.x)
+    }
+
+    // The listening surface has no remote tap targets. Only a navigation
+    // request may leave it. Keep all text and touch input outside the app.
+    static func permitsCommand(_ command: [String:Any], outsideApp: Bool) -> Bool {
+        if outsideApp || requestsHome(command) { return true }
+        switch command["type"] as? String {
+        case "computer.inspect", "computer.wait", "computer.sleep": return true
+        default: return false
+        }
+    }
+
+    static func requestsHome(_ command: [String:Any]) -> Bool {
+        guard command["modifiers"] == nil || (command["modifiers"] as? [Any])?.isEmpty == true else { return false }
+        switch command["type"] as? String {
+        case "computer.press": return (command["key"] as? String)?.lowercased() == "home"
+        case "computer.hotkey":
+            let keys = command["keys"] as? [String]
+            guard keys == nil || keys?.count == 1 else { return false }
+            let name = (command["name"] as? String ?? keys?.first ?? "").lowercased()
+            return name == "home" || name == "show_desktop"
+        default: return false
+        }
+    }
+
+    // A desktop drag can span several server messages, including a long hold
+    // without movement. Keep a physical contact down across those messages.
+    mutating func contact(_ command: [String:Any]) throws -> [PhoneInputEvent]? {
+        let kind = command["type"] as? String
+        let invalid = GlideError("触摸序列无效。")
+        func point(_ x: Double?, _ y: Double?) throws -> CGPoint {
+            guard let x, let y else { throw invalid }
+            return try safePoint(x,y)
+        }
+        if dragStart == nil {
+            if kind == "computer.release" { throw invalid }
+            guard kind == "computer.drag" || kind == "computer.hold",
+                  command["to"] == nil, command["x"] == nil, command["y"] == nil else { return nil }
+            _ = try decode(command)
+            let p = try point(x,y)
+            return [.touch(x:p.x,y:p.y,phase:.began)]
+        }
+        switch kind {
+        case "computer.move":
+            let a = try point(x,y)
+            _ = try decode(command)
+            let b = try point(x,y)
+            let count = min(12,max(1,Int(ceil(hypot(b.x-a.x,b.y-a.y)*22))))
+            let slowFinish = isVerticalDrag
+            return (1...count).map { i in
+                let t = Double(i)/Double(count)
+                let f = slowFinish ? t * (2 - t) : t
+                return .touch(x:a.x+(b.x-a.x)*f,y:a.y+(b.y-a.y)*f,phase:.moved)
+            }
+        case "computer.release":
+            let p = try point(x,y)
+            dragStart = nil
+            return [.touch(x:p.x,y:p.y,phase:.ended)]
+        case "computer.wait","computer.sleep","computer.inspect": return nil
+        default: throw invalid
+        }
+    }
+
+    private func swipe(_ from: CGPoint, _ to: CGPoint) throws -> PhoneAction {
+        let a = try safePoint(from.x,from.y), b = try safePoint(to.x,to.y)
+        let action = PhoneAction.swipe(fromX:a.x,fromY:a.y,toX:b.x,toY:b.y,duration:0.35)
+        guard action.inputValidationError == nil,
+              min(from.y,to.y) >= Double(height)*0.055, max(from.y,to.y) <= Double(height)*0.95 else {
+            throw GlideError("滑动超出应用区域。")
+        }
+        return action
+    }
+
+    mutating func decode(_ command: [String:Any]) throws -> PhoneAction? {
+        let invalid = GlideError("不支持的控制请求")
+        tapCount = 1
+        func axis(_ value: Any?, _ previous: Double?, _ limit: Int) throws -> Double? {
+            guard let value else { return previous }
+            let axis = value as? [String:Any]
+            var n = value as? Double ?? axis?["absolute"] as? Double
+            if let delta = axis?["relative"] as? Double, let previous { n = previous + delta }
+            guard let n, n.isFinite, n >= 0, n < Double(limit) else { throw invalid }
+            return n
+        }
+        guard (command["modifiers"] as? [Any] ?? []).isEmpty else { throw invalid }
+        switch command["type"] as? String {
+        case "computer.move","computer.click":
+            let a = try axis(command["x"],x,width)
+            let b = try axis(command["y"],y,height)
+            if command["type"] as? String == "computer.move" { x = a; y = b; return nil }
+            guard let a, let b, (command["button"] as? String ?? "left") == "left",
+                  let count = (command["count"] ?? command["clicks"] ?? 1) as? Int, (1...2).contains(count),
+                  (0.055...0.95).contains(b/Double(height)) else { throw invalid }
+            let point = try safePoint(a,b)
+            x = a; y = b
+            tapCount = count
+            return .tap(x:point.x,y:point.y)
+        case "computer.drag","computer.hold":
+            let button = (command["button"] ?? command["key"]) as? String
+            guard button == "left" || (button == nil && command["type"] as? String == "computer.drag") else { throw invalid }
+            let from = command["from"] as? [String:Any]
+            guard let a = try axis(from?["x"],x,width), let b = try axis(from?["y"],y,height) else { throw invalid }
+            let start = CGPoint(x:a,y:b)
+            let end = command["to"] as? [String:Any] ?? command
+            if end["x"] == nil && end["y"] == nil {
+                dragStart = start; x = a; y = b
+                return nil
+            }
+            dragStart = nil
+            guard let c = try axis(end["x"],a,width), let d = try axis(end["y"],b,height) else { throw invalid }
+            let action = try swipe(start,CGPoint(x:c,y:d))
+            x = c; y = d
+            return action
+        case "computer.scroll":
+            let dx = (command["dx"] ?? command["delta_x"]) as? Double ?? 0
+            let vertical = (command["dy"] ?? command["delta_y"] ?? command["y"]) as? Double ?? 0
+            guard dx.isFinite, vertical.isFinite else { throw invalid }
+            if abs(dx) > abs(vertical) {
+                let start = dx < 0 ? 0.8 : 0.2
+                return .swipe(fromX:start,fromY:0.5,toX:1-start,toY:0.5,duration:0.35)
+            }
+            let dy = vertical
+            // One bounded gesture per fresh screen. The list's content
+            // displacement can differ from finger travel on iOS.
+            guard dy != 0 else { throw invalid }
+            let distance: Double
+            switch abs(dy) {
+            case ...3: distance = 0.08
+            case ...12: distance = 0.25
+            default: distance = 0.64
+            }
+            let start = 0.5 + (dy < 0 ? distance : -distance) / 2
+            return .swipe(fromX:0.5,fromY:start,toX:0.5,toY:1-start,duration:distance < 0.4 ? 0.23 : 0.30)
+        case "computer.hotkey":
+            guard SpotlightSearch.requested(command) else { throw invalid }
+            // Spotlight gesture on the Home Screen.
+            return .swipe(fromX:0.5,fromY:0.3,toX:0.5,toY:0.77,duration:0.3)
+        case "computer.press":
+            guard let value = command["character"] as? String, value.count == 1,
+                  PhoneAction.typeText(value).inputValidationError == nil else { throw invalid }
+            return .typeText(value)
+        case "computer.text":
+            guard !QuickLaunch.reserved(command) else { throw invalid }
+            let action = PhoneAction.typeText(command["text"] as? String ?? "")
+            guard action.inputValidationError == nil else { throw invalid }
+            return action
+        case "computer.release":
+            defer { dragStart = nil }
+            guard let start = dragStart, let x, let y else { return nil }
+            return try swipe(start,CGPoint(x:x,y:y))
+        default: throw invalid
+        }
+    }
+}
+
+// Keep the session alive while the target app changes orientation, the
+// input service reattaches, or the display waits for a fresh frame.
+enum GlideControlState: Equatable {
+    case disconnected, paused, ready
+
+    static func evaluate(sameDevice: Bool, channelOpen: Bool, background: Bool,
+                         inputReady: Bool, freshFrame: Bool) -> Self {
+        guard sameDevice, channelOpen else { return .disconnected }
+        return background && inputReady && freshFrame ? .ready : .paused
+    }
+}
+
+// A screenshot can still be in flight when a swipe ends. Require the prior
+// capture to have arrived after lift, and allow the page animation to settle.
+// Reject commands already queued against the old view, even in the same batch.
+struct NavigationFeedback {
+    private(set) var pending: Date?
+    private var publishedAt = -Double.infinity
+    private var unverified: CGPoint?
+
+    // No command field identifies a safe icon. Never synthesize extra taps
+    // or retry the same unverified pixel. A new selection must come from vision.
+    func allowsTap(_ point: CGPoint, count: Int, video: GlideVideo) -> Bool {
+        guard count == 1, pending == nil else { return false }
+        guard let unverified else { return true }
+        let a = video.pixel(point), b = video.pixel(unverified)
+        return floor(a.x) != floor(b.x) || floor(a.y) != floor(b.y)
+    }
+
+    private(set) var vertical = false
+
+    private(set) var tap = false
+    private(set) var target: CGPoint?
+
+    mutating func began(at lift: Date, vertical: Bool = false, tap: Bool = false, target: CGPoint? = nil) {
+        self.target = target
+        self.tap = tap
+        pending = lift
+        self.vertical = vertical
+    }
+
+    func canSample(previous: Date, frame: Date) -> Bool {
+        guard let pending else { return true }
+        if vertical || (tap && target != nil) {
+            return frame > previous && frame.timeIntervalSince(pending) >= 0.12
+        }
+        return ready(previous:previous,frame:frame)
+    }
+
+    func ready(previous: Date, frame: Date, switchChanged: Bool = false) -> Bool {
+        guard let pending else { return true }
+        if tap, target != nil, switchChanged, frame > previous, frame.timeIntervalSince(pending) >= 0.12 { return true }
+        let minimum = tap ? 0.12 : (vertical ? 0.24 : 0.35)
+        return previous > pending && frame > previous && frame.timeIntervalSince(pending) >= minimum
+    }
+
+    mutating func published(at time: Double, changed: Bool? = nil) {
+        guard pending != nil else { return }
+        unverified = tap && changed != true ? target : nil
+        pending = nil
+        vertical = false
+        tap = false
+        target = nil
+        publishedAt = time
+    }
+
+    // An input revision may reset pending while the last Home frame is
+    // still missing. Resetting feedback is not evidence of a new image.
+    func waitingForImage(home:Bool, outside:Bool, submitted:Date, after:Date) -> Bool {
+        pending != nil || (home && (!outside || submitted <= after))
+    }
+
+    func accepts(arrival: Double, kind: String?) -> Bool {
+        switch kind {
+        case "computer.inspect", "computer.sleep", "computer.wait": return true
+        default: return pending == nil && arrival >= publishedAt
+        }
+    }
+}
+
+// Local routing never forwards a supplied URL, shortcut name or arguments.
+// Only a complete reserved command can select one of the fixed app targets.
+enum QuickLaunch: String, CaseIterable {
+    case clock = "f1", spotify = "f2", maps = "f3", routine = "f4", calculator = "calculator", settings = "settings"
+    var pairedTarget: UInt32? {
+        switch self {
+        case .clock: 1
+        case .spotify: 2
+        case .maps: 3
+        case .calculator: 5
+        case .settings: 6
+        case .routine: nil
+        }
+    }
+    static let routineURL = URL(string:"shortcuts://run-shortcut?name=Skydive%20Alarms")!
+
+    static func reserved(_ command: [String:Any]) -> Bool {
+        command["type"] as? String == "computer.text" &&
+            (command["text"] as? String)?.lowercased().hasPrefix("[[skydive:") == true
+    }
+
+    static func parse(_ command: [String:Any]) -> Self? {
+        if reserved(command) {
+            guard command["modifiers"] == nil || (command["modifiers"] as? [Any])?.isEmpty == true else { return nil }
+            switch command["text"] as? String {
+            case "[[skydive:clock]]": return .clock
+            case "[[skydive:spotify]]": return .spotify
+            case "[[skydive:maps]]": return .maps
+            case "[[skydive:calculator]]": return .calculator
+            case "[[skydive:settings]]": return .settings
+            default: return nil
+            }
+        }
+        guard command["type"] as? String == "computer.press",
+              command["modifiers"] == nil || (command["modifiers"] as? [Any])?.isEmpty == true,
+              command["character"] == nil, command["keys"] == nil,
+              (command["count"] as? Int ?? 1) == 1,
+              let key = command["key"] as? String else { return nil }
+        guard ["f1","f2","f3","f4"].contains(key.lowercased()) else { return nil }
+        return Self(rawValue:key.lowercased())
+    }
+
+    func permitted(disabled: Bool, routineEnabled: Bool, outside: Bool, attempted: Set<Self>, searchOnly: Bool = false) -> Bool {
+        guard !searchOnly || self == .routine else { return false }
+        guard !disabled, !attempted.contains(self) else { return false }
+        return self != .routine || (routineEnabled && !outside)
+    }
+}
+
+// A Chinese phrase is entered through the user's active system IME.
+// Generating keystrokes neither chooses a candidate nor submits the field.
+enum LiveTextInput {
+    static func requestsInputSource(_ body:[String:Any]) -> Bool {
+        body["type"] as? String == "computer.hotkey" &&
+            body["name"] as? String == "input_source" &&
+            (body["modifiers"] == nil || (body["modifiers"] as? [Any])?.isEmpty == true) &&
+            body["key"] == nil && body["keys"] == nil && body["text"] == nil &&
+            body["character"] == nil && (body["count"] == nil || body["count"] as? Int == 1)
+    }
+
+    static func pinyin(_ value:String) -> String? {
+        guard let latin = value.applyingTransform(.toLatin,reverse:false) else { return nil }
+        let normalized = latin.replacingOccurrences(of:"[üǖǘǚǜ]",with:"v",options:.regularExpression)
+        guard let ascii = normalized.applyingTransform(.stripDiacritics,reverse:false) else { return nil }
+        return ascii.replacingOccurrences(of:" ",with:"").lowercased()
+    }
+
+    // Ordinary ASCII continues through the literal text validator. Do not
+    // silently transliterate mixed text, URLs, or reserved commands.
+    static func composition(_ body:[String:Any]) throws -> String? {
+        guard body["type"] as? String == "computer.text",
+              let value = body["text"] as? String, !value.utf8.allSatisfy({ $0 < 128 }) else { return nil }
+        guard value.utf8.count <= 18, (1...6).contains(value.unicodeScalars.count),
+              value.unicodeScalars.allSatisfy({ (0x3400...0x4dbf).contains($0.value) || (0x4e00...0x9fff).contains($0.value) }),
+              body["modifiers"] == nil || (body["modifiers"] as? [Any])?.isEmpty == true,
+              body["keys"] == nil, body["key"] == nil, body["character"] == nil, body["count"] == nil,
+              let keys = pinyin(value), (1...24).contains(keys.utf8.count),
+              keys.utf8.allSatisfy({ (97...122).contains($0) }) else {
+            throw GlideError("请分段输入简体中文或英文，再核对候选字。")
+        }
+        return keys
+    }
+}
+
+// Only one search query may follow a Spotlight request. Store no search terms.
+struct SpotlightSearch {
+    private var opened: (UUID, Double)?
+
+    static func requested(_ body:[String:Any]) -> Bool {
+        guard body["type"] as? String == "computer.hotkey",
+              body["name"] as? String == "spotlight",
+              body["modifiers"] == nil || (body["modifiers"] as? [Any])?.isEmpty == true,
+              body["keys"] == nil, body["key"] == nil, body["text"] == nil,
+              body["character"] == nil, body["count"] == nil || body["count"] as? Int == 1 else { return false }
+        return true
+    }
+
+    mutating func began(transition:UUID, now:Double) {
+        opened = (transition,now)
+    }
+
+    mutating func consume(_ body:[String:Any], transition:UUID, now:Double) throws -> String? {
+        guard let (page,time) = opened else { return nil }
+        let kind = body["type"] as? String
+        if ["computer.sleep","computer.wait","computer.inspect","computer.move"].contains(kind ?? "") {
+            return nil
+        }
+        opened = nil
+        guard kind == "computer.text", !QuickLaunch.reserved(body) else { return nil }
+        guard page == transition, (0...12).contains(now-time),
+              body["modifiers"] == nil || (body["modifiers"] as? [Any])?.isEmpty == true,
+              body["keys"] == nil, body["key"] == nil, body["character"] == nil,
+              let raw = body["text"] as? String, let keys = Self.keys(for:raw)
+        else { throw GlideError("搜索状态已变化或应用名称无法输入。") }
+        return keys
+    }
+
+    static func keys(for raw:String) -> String? {
+        guard !raw.isEmpty, raw.count <= 64, raw.utf8.count <= 256,
+              !raw.contains("[["), !raw.contains("]]"), !raw.contains("://"),
+              raw.unicodeScalars.allSatisfy({ (32...126).contains($0.value) ||
+                  (0x3400...0x4dbf).contains($0.value) || (0x4e00...0x9fff).contains($0.value) })
+        else { return nil }
+        let name = raw.trimmingCharacters(in:.whitespaces)
+        let keys:String
+        if name.utf8.allSatisfy({ $0 < 128 }) {
+            keys = name
+        } else {
+            // Keep ü distinct from u in a Pinyin query, e.g. 旅 -> lv.
+            guard let pinyin = LiveTextInput.pinyin(name) else { return nil }
+            keys = pinyin
+        }
+        guard PhoneAction.typeText(keys).inputValidationError == nil,
+              keys.utf8.contains(where:{ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) })
+        else { return nil }
+        return keys
+    }
+}

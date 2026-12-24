@@ -1,0 +1,2063 @@
+--- a/Rust/DeviceHubFFI/Cargo.toml
++++ b/Rust/DeviceHubFFI/Cargo.toml
+@@ -14,7 +14,7 @@
+ [dependencies]
+ crc32fast = "1.5"
+ ed25519-dalek = { version = "2.2", features = ["zeroize"] }
+-idevice = { path = "../../Vendor/idevice/idevice", default-features = false, features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter"] }
++idevice = { path = "../../Vendor/idevice/idevice", default-features = false, features = ["ring", "remote_pairing", "tunnel_tcp_stack", "display_stream", "mobile_image_mounter", "dvt"] }
+ plist = "1.10"
+ serde = { version = "1.0", features = ["derive"] }
+ serde_json = "1.0"
+--- a/Packages/DeviceHubKit/Sources/DeviceHubMedia/DeviceHubMedia.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubMedia/DeviceHubMedia.swift
+@@ -250,3 +250,80 @@
+         return containsSyncNALUnit
+     }
+ }
++
++
++/// Phone Probe's bounded diagnostics and explicit decoder-selection experiment.
++/// Selection is captured when each decoder is created; authentication is unchanged.
++public final class MediaFailureProbe: @unchecked Sendable {
++    public static let shared = MediaFailureProbe()
++
++    public enum DecoderMode: String, Codable, Sendable {
++        case systemDefault, softwareOnly
++    }
++
++    public struct DecoderConfiguration: Codable, Equatable, Sendable {
++        public let requestedMode: DecoderMode
++        public let hardwareAccelerated: Bool?
++        public let hardwareQueryStatus: Int32
++    }
++
++    public enum Source: String, Codable, Sendable {
++        case videoToolbox, decoderSubmission, decoderOutput, missingConfiguration
++        case nativeVideoFailure, nativeBufferSaturated, nativeInvalidAccessUnit, nativeInvalidConfiguration
++        case nativeInvalidSequence, nativeMissingConfiguration, nativeMultipleConsumers
++        case videoStreamEnded, frameStreamEnded
++        case videoConsumerFailure, frameConsumerFailure
++    }
++
++    public struct Event: Codable, Equatable, Sendable {
++        public let sequence: Int
++        public let source: Source
++        public let detail: String?
++        public let status: Int32?
++        public let nativeCode: String?
++        public let nativeStage: String?
++    }
++
++    private let lock = NSLock()
++    private var sequence = 0
++    private var entries: [(UUID, Event)] = []
++    private var selectedMode: DecoderMode = .systemDefault
++    private var configurations: [(UUID, DecoderConfiguration)] = []
++    public init() {}
++
++    public var decoderMode: DecoderMode {
++        get { lock.withLock { selectedMode } }
++        set { lock.withLock { selectedMode = newValue } }
++    }
++
++    public func recordConfiguration(generation: SessionGeneration, mode: DecoderMode,
++                                    hardwareAccelerated: Bool?, queryStatus: Int32) {
++        lock.withLock {
++            configurations.append((generation.rawValue, DecoderConfiguration(requestedMode: mode,
++                hardwareAccelerated: hardwareAccelerated, hardwareQueryStatus: queryStatus)))
++            if configurations.count > 16 { configurations.removeFirst(configurations.count - 16) }
++        }
++    }
++
++    public func decoderConfigurations(generation: SessionGeneration) -> [DecoderConfiguration] {
++        lock.withLock { configurations.filter { $0.0 == generation.rawValue }.map { $0.1 } }
++    }
++
++    public func record(generation: SessionGeneration, source: Source,
++                       error: MediaDecoderError? = nil, status: Int32? = nil,
++                       nativeCode: String? = nil, nativeStage: String? = nil) {
++        lock.withLock {
++            sequence += 1
++            // MediaDecoderError is a closed vocabulary with no payload strings.
++            let detail = error.map { String(describing: $0) }
++            entries.append((generation.rawValue,
++                Event(sequence: sequence, source: source, detail: detail, status: status,
++                      nativeCode: nativeCode, nativeStage: nativeStage)))
++            if entries.count > 32 { entries.removeFirst(entries.count - 32) }
++        }
++    }
++
++    public func snapshot(generation: SessionGeneration) -> [Event] {
++        lock.withLock { entries.filter { $0.0 == generation.rawValue }.map { $0.1 } }
++    }
++}
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemoteSessionMediaOperation.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemoteSessionMediaOperation.swift
+@@ -26,6 +26,7 @@
+                         let decoder,
+                         let decoderConfiguration
+                     else {
++                        MediaFailureProbe.shared.record(generation: generation, source: .missingConfiguration)
+                         throw DeviceHubError.decoderFailed
+                     }
+                     try await decoder.decode(
+@@ -38,17 +39,36 @@
+                 case .discontinuity:
+                     try await resetDecoder()
+ 
+-                case .failed:
++                case let .failed(failure):
++                    switch failure.reason {
++                    case .bufferSaturated:
++                        MediaFailureProbe.shared.record(generation: generation, source: .nativeBufferSaturated)
++                    case .invalidAccessUnit:
++                        MediaFailureProbe.shared.record(generation: generation, source: .nativeInvalidAccessUnit)
++                    case .invalidConfiguration:
++                        MediaFailureProbe.shared.record(generation: generation, source: .nativeInvalidConfiguration)
++                    case .invalidSequence:
++                        MediaFailureProbe.shared.record(generation: generation, source: .nativeInvalidSequence)
++                    case .missingConfiguration:
++                        MediaFailureProbe.shared.record(generation: generation, source: .nativeMissingConfiguration)
++                    case .multipleConsumers:
++                        MediaFailureProbe.shared.record(generation: generation, source: .nativeMultipleConsumers)
++                    case let .native(native):
++                        MediaFailureProbe.shared.record(generation: generation, source: .nativeVideoFailure,
++                            nativeCode: native.code, nativeStage: native.stage)
++                    }
+                     throw DeviceHubError.decoderFailed
+ 
+                 case .finished:
+                     return
+                 }
+             }
++            MediaFailureProbe.shared.record(generation: generation, source: .videoStreamEnded)
+             throw DeviceHubError.decoderFailed
+         } catch is CancellationError {
+             return
+         } catch let error as MediaDecoderError {
++            MediaFailureProbe.shared.record(generation: generation, source: .decoderSubmission, error: error)
+             await terminateForMediaFailure(
+                 error.deviceHubError,
+                 stage: mediaDiagnosticStage(for: error)
+@@ -56,6 +76,7 @@
+         } catch let error as DeviceHubError {
+             await terminateForMediaFailure(error)
+         } catch {
++            MediaFailureProbe.shared.record(generation: generation, source: .videoConsumerFailure)
+             await terminateForMediaFailure(.decoderFailed)
+         }
+     }
+@@ -71,15 +92,18 @@
+             guard !Task.isCancelled else {
+                 return
+             }
++            MediaFailureProbe.shared.record(generation: generation, source: .frameStreamEnded)
+             await terminateForMediaFailure(.decoderFailed)
+         } catch is CancellationError {
+             return
+         } catch let error as MediaDecoderError {
++            MediaFailureProbe.shared.record(generation: generation, source: .decoderOutput, error: error)
+             await terminateForMediaFailure(
+                 error.deviceHubError,
+                 stage: mediaDiagnosticStage(for: error)
+             )
+         } catch {
++            MediaFailureProbe.shared.record(generation: generation, source: .frameConsumerFailure)
+             await terminateForMediaFailure(.decoderFailed)
+         }
+     }
+--- a/Packages/DeviceHubKit/Sources/DeviceHubMedia/HEVCVideoDecoder.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubMedia/HEVCVideoDecoder.swift
+@@ -32,6 +32,7 @@
+     public nonisolated let frames: AsyncThrowingStream<RemoteDisplayFrame, Error>
+ 
+     private let generation: SessionGeneration
++    private let decoderMode: MediaFailureProbe.DecoderMode
+     private let gate: FrameDeliveryGate
+     private var nextPipelineToken: UInt64 = 1
+     private var nextPresentationTimeValue: Int64 = 0
+@@ -54,6 +55,7 @@
+         }
+         frames = pair.stream
+         self.generation = generation
++        self.decoderMode = MediaFailureProbe.shared.decoderMode
+         self.gate = gate
+     }
+ 
+@@ -141,6 +143,8 @@
+             completionHandler: completion
+         )
+         guard status == noErr else {
++            MediaFailureProbe.shared.record(generation: generation, source: .videoToolbox,
++                error: mediaSystemError(operation: .submitFrame, status: status), status: status)
+             DeviceHubMediaTrace.emit(
+                 "decoder_submit_failed status=\(status)"
+             )
+@@ -269,19 +273,39 @@
+             kCVPixelBufferIOSurfacePropertiesKey:
+                 [:] as CFDictionary
+         ] as CFDictionary
++        let specification: CFDictionary? = decoderMode == .softwareOnly
++            ? [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder:
++                NSNumber(value: false)] as CFDictionary : nil
+         var session: VTDecompressionSession?
+         let creationStatus = VTDecompressionSessionCreate(
+             allocator: kCFAllocatorDefault,
+             formatDescription: formatDescription,
+-            decoderSpecification: nil,
++            decoderSpecification: specification,
+             imageBufferAttributes: attributes,
+             decompressionSessionOut: &session
+         )
+         guard creationStatus == noErr, let session else {
++            MediaFailureProbe.shared.record(generation: generation, source: .videoToolbox,
++                error: mediaSystemError(operation: .createDecompressionSession, status: creationStatus),
++                status: creationStatus)
+             throw mediaSystemError(
+                 operation: .createDecompressionSession,
+                 status: creationStatus
+             )
++        }
++
++        var hardwareValue: CFTypeRef?
++        let hardwareQueryStatus = VTSessionCopyProperty(session,
++            key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
++            allocator: kCFAllocatorDefault, valueOut: &hardwareValue)
++        let hardwareAccelerated = hardwareQueryStatus == noErr
++            ? (hardwareValue as? NSNumber)?.boolValue : nil
++        MediaFailureProbe.shared.recordConfiguration(generation: generation, mode: decoderMode,
++            hardwareAccelerated: hardwareAccelerated, queryStatus: hardwareQueryStatus)
++        // A software experiment must never silently run on a confirmed hardware decoder.
++        if decoderMode == .softwareOnly && hardwareAccelerated == true {
++            VTDecompressionSessionInvalidate(session)
++            throw MediaDecoderError.systemFailure(.createDecompressionSession, .unsupportedFormat)
+         }
+ 
+         let propertyStatus = VTSessionSetProperty(
+@@ -462,6 +486,8 @@
+             return
+         }
+         guard status == noErr else {
++            MediaFailureProbe.shared.record(generation: metadata.generation, source: .videoToolbox,
++                error: mediaSystemError(operation: .completeFrame, status: status), status: status)
+             fail(
+                 token: token,
+                 error: mediaSystemError(
+@@ -487,6 +513,9 @@
+             imageOut: &image
+         )
+         guard conversionStatus == noErr, let image else {
++            MediaFailureProbe.shared.record(generation: metadata.generation, source: .videoToolbox,
++                error: mediaSystemError(operation: .createImage, status: conversionStatus),
++                status: conversionStatus)
+             fail(
+                 token: token,
+                 error: mediaSystemError(
+--- a/Rust/DeviceHubFFI/include/device_hub_ffi.h
++++ b/Rust/DeviceHubFFI/include/device_hub_ffi.h
+@@ -209,11 +209,14 @@
+ #define DH_EVENT_VIDEO_DISCONTINUITY ((DhEventKind)17)
+ #define DH_EVENT_INPUT_READY ((DhEventKind)18)
+ #define DH_EVENT_DISPLAY_GEOMETRY ((DhEventKind)19)
++#define DH_EVENT_INPUT_SUSPENDED ((DhEventKind)20)
+ 
+ typedef uint32_t DhRemoteOperation;
+ #define DH_REMOTE_OPERATION_SCREENSHOT ((DhRemoteOperation)1)
+ #define DH_REMOTE_OPERATION_CONTROL_STREAM ((DhRemoteOperation)2)
+ #define DH_REMOTE_OPERATION_PAIR_VERIFY ((DhRemoteOperation)3)
++// Phone Probe: bounded PNG observation with authenticated tap input.
++#define DH_REMOTE_OPERATION_SCREENSHOT_PROBE ((DhRemoteOperation)4)
+ 
+ typedef uint32_t DhVideoNegotiationOutcome;
+ #define DH_VIDEO_NEGOTIATION_SUCCEEDED ((DhVideoNegotiationOutcome)1)
+--- a/Rust/DeviceHubFFI/src/abi.rs
++++ b/Rust/DeviceHubFFI/src/abi.rs
+@@ -336,6 +336,8 @@
+     InputReady = 18,
+     /// `display_geometry` contains device-reported orientation and pixel geometry.
+     DisplayGeometry = 19,
++    /// Screenshot geometry is temporarily untrusted. Native input is suspended.
++    InputSuspended = 20,
+ }
+ 
+ /// Operation selected by [`DhRemoteSessionConfig`].
+@@ -348,6 +350,8 @@
+     ControlStream = 2,
+     /// Authenticate one discovered endpoint with Pair Verify and complete.
+     PairVerify = 3,
++    /// Phone Probe: bounded PNG observation with tap input, without video.
++    ScreenshotProbe = 4,
+ }
+ 
+ /// Result of configuring the caller-owned video receiver.
+--- a/Rust/DeviceHubFFI/src/model.rs
++++ b/Rust/DeviceHubFFI/src/model.rs
+@@ -348,6 +348,7 @@
+ /// Copied operation-specific state for an authenticated remote session.
+ #[derive(Clone, Debug)]
+ pub(crate) enum RemoteMode {
++    ScreenshotProbe,
+     Screenshot,
+     ControlStream,
+     PairVerify,
+@@ -479,6 +480,14 @@
+             "Video negotiator offer is invalid.",
+         )?;
+         let mode = match raw.operation {
++            value if value == crate::abi::DhRemoteOperation::ScreenshotProbe as u32 => {
++                if !offer.is_empty() {
++                    return Err(ValidationError::new(
++                        "Screenshot probes must not include a video negotiator offer.",
++                    ));
++                }
++                RemoteMode::ScreenshotProbe
++            }
+             value if value == crate::abi::DhRemoteOperation::Screenshot as u32 => {
+                 if !offer.is_empty() {
+                     return Err(ValidationError::new(
+@@ -947,6 +956,16 @@
+         );
+     }
+ 
++    #[test]
++    fn screenshot_probe_preserves_authentication_and_rejects_media_offers() {
++        let mode = crate::abi::DhRemoteOperation::ScreenshotProbe as u32;
++        let tag = matching_auth_tag();
++        assert!(matches!(copy_remote_operation(mode, &tag, &[]).unwrap().mode,
++                         RemoteMode::ScreenshotProbe));
++        assert!(copy_remote_operation(mode, &[3; 6], &[]).is_err());
++        assert!(copy_remote_operation(mode, &tag, b"unexpected-media-offer").is_err());
++    }
++
+     fn matching_auth_tag() -> [u8; 6] {
+         compute_auth_tag(&[2; 16], "2C59A560-57EB-48FA-8287-482A30ADE1A1")
+     }
+--- a/Rust/DeviceHubFFI/src/session.rs
++++ b/Rust/DeviceHubFFI/src/session.rs
+@@ -153,6 +153,7 @@
+         dimensions: PngDimensions,
+     },
+     InputReady,
++    InputSuspended,
+     DisplayGeometry(DhDisplayGeometry),
+     Completed,
+     Failed(Vec<u8>),
+@@ -191,24 +192,83 @@
+ /// Protocol-owned receive side and readiness gates for generation-safe control.
+ pub(crate) struct ControlGate {
+     receiver: mpsc::Receiver<ControlCommand>,
+-    input_ready: Arc<AtomicBool>,
++    input_ready: Arc<StdMutex<InputAdmission>>,
+     video_control_ready: Arc<AtomicBool>,
+     video_negotiation_pending: Arc<AtomicBool>,
+ }
+ 
++#[derive(Default)]
++struct InputAdmission {
++    ready: bool,
++    // Release barriers may arrive while iPadOS is still attaching a keyboard.
++    pending_releases: usize,
++}
++
+ impl ControlGate {
+     pub(crate) fn enable_input(&self) {
+-        self.input_ready.store(true, Ordering::Release);
++        self.input_ready.lock().unwrap().ready = true;
++    }
++
++    pub(crate) fn keyboard_allowed(&self) -> bool {
++        let state = self.input_ready.lock().unwrap();
++        state.ready && state.pending_releases == 0
++    }
++
++    pub(crate) fn suspend_input(&mut self) -> bool {
++        // Admission holds the same lock through enqueue, so after this point no
++        // old input can slip back into the queue while we discard it.
++        let mut ready = self.input_ready.lock().unwrap();
++        if !std::mem::replace(&mut ready.ready, false) {
++            return false;
++        }
++        while self.receiver.try_recv().is_ok() {}
++        ready.pending_releases = 0;
++        true
+     }
+ 
+     pub(crate) async fn receive(&mut self) -> Option<ControlCommand> {
+-        self.receiver.recv().await
++        let next = self.receiver.recv().await;
++        if matches!(next, Some(ControlCommand::ReleaseAllInput)) {
++            let mut state = self.input_ready.lock().unwrap();
++            state.pending_releases -= 1;
++        }
++        next
++    }
++}
++
++#[cfg(test)]
++mod input_suspension_tests {
++    use super::*;
++
++    #[test]
++    fn suspension_discards_pre_rotation_commands_and_reopens_for_stable_input() {
++        let (send, receiver) = mpsc::channel(4);
++        let mut gate = ControlGate {
++            receiver,
++            input_ready: Arc::new(StdMutex::new(InputAdmission::default())),
++            video_control_ready: Arc::new(AtomicBool::new(false)),
++            video_negotiation_pending: Arc::new(AtomicBool::new(false)),
++        };
++        assert!(!gate.suspend_input());
++        gate.enable_input();
++        assert!(gate.keyboard_allowed());
++        gate.input_ready.lock().unwrap().pending_releases = 1;
++        assert!(!gate.keyboard_allowed());
++        assert!(send.try_send(ControlCommand::Touch(TouchIntent::Tap { x: 1, y: 2 })).is_ok());
++        assert!(gate.suspend_input());
++        assert!(!gate.input_ready.lock().unwrap().ready);
++        assert!(matches!(gate.receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
++        assert!(!gate.suspend_input());
++        gate.enable_input();
++        assert!(gate.keyboard_allowed());
++        assert!(send.try_send(ControlCommand::Touch(TouchIntent::Tap { x: 3, y: 4 })).is_ok());
++        assert!(matches!(gate.receiver.try_recv(), Ok(ControlCommand::Touch(TouchIntent::Tap { x: 3, y: 4 }))));
+     }
+ }
+ 
+ impl Drop for ControlGate {
+     fn drop(&mut self) {
+-        self.input_ready.store(false, Ordering::Release);
++        self.input_ready.lock().unwrap().ready = false;
+         self.video_control_ready.store(false, Ordering::Release);
+         self.video_negotiation_pending
+             .store(false, Ordering::Release);
+@@ -329,6 +389,10 @@
+ 
+     pub(crate) fn input_ready(&self) -> Result<(), PublicFailure> {
+         self.send(EventMessage::InputReady)
++    }
++
++    pub(crate) fn input_suspended(&self) -> Result<(), PublicFailure> {
++        self.send(EventMessage::InputSuspended)
+     }
+ 
+     pub(crate) fn display_geometry(
+@@ -611,7 +675,7 @@
+     dispatcher: Option<JoinHandle<()>>,
+     emitter: EventEmitter,
+     generation: DhGeneration,
+-    input_ready: Arc<AtomicBool>,
++    input_ready: Arc<StdMutex<InputAdmission>>,
+     lifecycle: Arc<AtomicU8>,
+     media: MediaEmitter,
+     pending_request_id: Arc<AtomicU64>,
+@@ -674,7 +738,7 @@
+         let (cancel, cancel_receiver) = watch::channel(false);
+         let (acknowledgements, acknowledgement_receiver) = mpsc::channel(ACK_QUEUE_CAPACITY);
+         let (controls, control_receiver) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
+-        let input_ready = Arc::new(AtomicBool::new(false));
++        let input_ready = Arc::new(StdMutex::new(InputAdmission::default()));
+         let video_control_ready = Arc::new(AtomicBool::new(false));
+         let video_negotiation_pending = Arc::new(AtomicBool::new(false));
+         let control_gate = ControlGate {
+@@ -804,7 +868,7 @@
+                         self.media.disable();
+                         let _ = self.start.send(StartCommand::Shutdown);
+                         let _ = self.cancel.send(true);
+-                        self.input_ready.store(false, Ordering::Release);
++                        self.input_ready.lock().unwrap().ready = false;
+                         self.video_control_ready.store(false, Ordering::Release);
+                         self.video_negotiation_pending
+                             .store(false, Ordering::Release);
+@@ -824,7 +888,7 @@
+                     {
+                         self.media.disable();
+                         self.pending_request_id.store(0, Ordering::Release);
+-                        self.input_ready.store(false, Ordering::Release);
++                        self.input_ready.lock().unwrap().ready = false;
+                         self.video_control_ready.store(false, Ordering::Release);
+                         self.video_negotiation_pending
+                             .store(false, Ordering::Release);
+@@ -982,8 +1046,7 @@
+         generation: DhGeneration,
+         intent: TouchIntent,
+     ) -> Result<(), PublicFailure> {
+-        self.require_input_ready(generation)?;
+-        self.enqueue_control(ControlCommand::Touch(intent), "touch_input")
++        self.enqueue_input(generation, ControlCommand::Touch(intent), "touch_input")
+     }
+ 
+     pub(crate) fn send_keyboard(
+@@ -991,8 +1054,7 @@
+         generation: DhGeneration,
+         intent: KeyboardIntent,
+     ) -> Result<(), PublicFailure> {
+-        self.require_input_ready(generation)?;
+-        self.enqueue_control(ControlCommand::Keyboard(intent), "keyboard_input")
++        self.enqueue_input(generation, ControlCommand::Keyboard(intent), "keyboard_input")
+     }
+ 
+     pub(crate) fn send_hardware_button(
+@@ -1000,8 +1062,8 @@
+         generation: DhGeneration,
+         intent: HardwareButtonIntent,
+     ) -> Result<(), PublicFailure> {
+-        self.require_input_ready(generation)?;
+-        self.enqueue_control(
++        self.enqueue_input(
++            generation,
+             ControlCommand::HardwareButton(intent),
+             "hardware_button_input",
+         )
+@@ -1012,22 +1074,31 @@
+         generation: DhGeneration,
+         intent: RotationIntent,
+     ) -> Result<(), PublicFailure> {
+-        self.require_input_ready(generation)?;
+-        self.enqueue_control(ControlCommand::Rotate(intent), "rotation")
++        self.enqueue_input(generation, ControlCommand::Rotate(intent), "rotation")
+     }
+ 
+     pub(crate) fn release_all_input(&self, generation: DhGeneration) -> Result<(), PublicFailure> {
+-        self.require_input_ready(generation)?;
+-        self.enqueue_control(ControlCommand::ReleaseAllInput, "input_cleanup")
+-    }
+-
+-    fn require_input_ready(&self, generation: DhGeneration) -> Result<(), PublicFailure> {
++        self.enqueue_input(generation, ControlCommand::ReleaseAllInput, "input_cleanup")
++    }
++
++    fn enqueue_input(
++        &self,
++        generation: DhGeneration,
++        command: ControlCommand,
++        stage: &'static str,
++    ) -> Result<(), PublicFailure> {
+         self.require_generation(generation, "input")?;
+-        self.require_ready_flag(
+-            &self.input_ready,
+-            "input",
+-            "Input requires authenticated HID services in the active generation.",
+-        )
++        let mut state = self.input_ready.lock().unwrap();
++        if self.lifecycle.load(Ordering::Acquire) != STATE_RUNNING || !state.ready {
++            return Err(invalid_control_state(
++                stage,
++                "Input requires authenticated HID services and trusted display geometry.",
++            ));
++        }
++        let releasing = matches!(command, ControlCommand::ReleaseAllInput);
++        self.enqueue_control(command, stage)?;
++        if releasing { state.pending_releases += 1; }
++        Ok(())
+     }
+ 
+     fn require_generation(
+@@ -1081,7 +1152,7 @@
+         self.media.disable();
+         let previous = self.lifecycle.swap(STATE_STOPPED, Ordering::AcqRel);
+         self.pending_request_id.store(0, Ordering::Release);
+-        self.input_ready.store(false, Ordering::Release);
++        self.input_ready.lock().unwrap().ready = false;
+         self.video_control_ready.store(false, Ordering::Release);
+         self.video_negotiation_pending
+             .store(false, Ordering::Release);
+@@ -1172,7 +1243,7 @@
+     let is_control_stream = matches!(
+         &operation,
+         Operation::Remote(operation)
+-            if matches!(&operation.mode, crate::model::RemoteMode::ControlStream)
++            if matches!(&operation.mode, crate::model::RemoteMode::ControlStream | crate::model::RemoteMode::ScreenshotProbe)
+     );
+     let result = if is_control_stream {
+         Some(runtime.block_on(crate::protocol::run(
+@@ -1370,6 +1441,15 @@
+             DhBytes::empty(),
+             None,
+         ),
++        EventMessage::InputSuspended => (
++            DhEventKind::InputSuspended,
++            DhSessionState::Connected,
++            DhConnectionPhase::Streaming,
++            0,
++            0,
++            DhBytes::empty(),
++            None,
++        ),
+         EventMessage::DisplayGeometry(geometry) => {
+             display_geometry_view = Some(*geometry);
+             (
+--- a/Rust/DeviceHubFFI/src/protocol.rs
++++ b/Rust/DeviceHubFFI/src/protocol.rs
+@@ -328,6 +328,10 @@
+         TcpStream::connect(tunnel_endpoint),
+     )
+     .await?;
++    // Send short acknowledgements promptly during large PNG transfers.
++    if matches!(&operation.mode, RemoteMode::ScreenshotProbe) {
++        let _ = tunnel_stream.set_nodelay(true);
++    }
+     let tunnel = stage(
+         TUNNEL_TIMEOUT,
+         PublicFailure::new(
+@@ -402,6 +406,13 @@
+     let readiness = verify_developer_readiness(&mut adapter, &mut handshake).await?;
+ 
+     match operation.mode {
++        RemoteMode::ScreenshotProbe => {
++            let cancellation = cancellation.ok_or_else(|| PublicFailure::new(
++                "invalid_state", "png_input", false, "Missing owned cancellation channel."))?;
++            // Keep capture and HID futures off the stack of the pairing worker.
++            Box::pin(run_png_input_probe(&readiness, &mut adapter, &mut handshake,
++                                         &emitter, controls, cancellation)).await
++        }
+         RemoteMode::Screenshot => {
+             capture_screenshot(&readiness, &mut adapter, &mut handshake, &emitter).await?;
+             stage(
+@@ -469,12 +480,20 @@
+     provider: &mut impl RsdProvider,
+     handshake: &mut RsdHandshake,
+     emitter: &EventEmitter,
+-) -> Result<(), PublicFailure> {
++) -> Result<crate::png::PngDimensions, PublicFailure> {
+     emitter.phase(
+         DhConnectionPhase::CapturingScreenshot,
+         DhSessionState::Connected,
+     )?;
+     let mut screenshot_client = open_screenshot_service(readiness, provider, handshake).await?;
++    let (screenshot, dimensions) = read_screenshot(&mut screenshot_client).await?;
++    emitter.screenshot(screenshot, dimensions)?;
++    Ok(dimensions)
++}
++
++async fn read_screenshot(
++    screenshot_client: &mut ScreenCaptureServiceClient<Box<dyn idevice::ReadWrite>>,
++) -> Result<(Vec<u8>, crate::png::PngDimensions), PublicFailure> {
+     let screenshot = stage(
+         SCREENSHOT_TIMEOUT,
+         PublicFailure::new(
+@@ -494,7 +513,744 @@
+             "The target returned an invalid PNG screenshot.",
+         )
+     })?;
+-    emitter.screenshot(screenshot, dimensions)
++    Ok((screenshot, dimensions))
++}
++
++// Phone Probe: PNG capture and authenticated input share one owned session.
++// The capture future is retained while input is serviced, never restarted by a tap.
++async fn run_png_input_probe(
++    readiness: &DeveloperReady,
++    adapter: &mut tcp::handle::AdapterHandle,
++    handshake: &mut RsdHandshake,
++    emitter: &EventEmitter,
++    mut controls: ControlGate,
++    mut cancellation: tokio::sync::watch::Receiver<bool>,
++) -> Result<(), PublicFailure> {
++    for name in [UNIVERSAL_HID_SERVICE, INDIGO_HID_SERVICE, ORIENTATION_SERVICE] {
++        require_prepared_service(handshake, name)?;
++    }
++    emitter.phase(DhConnectionPhase::OpeningInput, DhSessionState::Connected)?;
++    let mut universal_hid = stage(INPUT_TIMEOUT, input_service_connection_failed(),
++        UniversalHidServiceClient::connect_rsd(adapter, handshake)).await?;
++    let mut indigo_hid = stage(INPUT_TIMEOUT, input_service_connection_failed(),
++        IndigoHidClient::connect_rsd(adapter, handshake)).await?;
++    let mut orientation = stage(INPUT_TIMEOUT, orientation_service_connection_failed(),
++        OrientationServiceClient::connect_rsd(adapter, handshake)).await?;
++    let mut keyboard = PngKeyboard::new();
++    let mut keyboard_adapter = adapter.clone();
++    let mut keyboard_handshake = handshake.clone();
++    // No keyboard is registered on the touch client. The shared non-keyboard
++    // dispatcher and its cleanup state never receive a keyboard intent.
++    const NO_KEYBOARD: u64 = 0;
++    let mut screen = open_screenshot_service(readiness, adapter, handshake).await?;
++    let mut previous_orientation = stage(INPUT_TIMEOUT, orientation_state_failed(),
++        orientation.current_orientation()).await?;
++    let mut stable = FrameStability::default();
++    let (request, rx) = tokio::sync::mpsc::channel(1);
++    // The worker waits for an explicit request before opening a second service.
++    // Both futures and the Instruments connection are dropped on session exit.
++    let mut worker = Box::pin(instruments_capture(adapter.clone(), handshake.clone(), rx));
++    let mut source = CaptureSource::CoreDevice;
++    let mut dvt_retries = 0u8;
++    let mut recovery = DvtRecovery::default();
++    let mut input_suspended = true;
++    let mut last_valid_frame = tokio::time::Instant::now();
++    let mut cleanup = InputCleanupState::default();
++    let mut next_capture = tokio::time::Instant::now();
++    let result = 'probe: loop {
++        let capture_at = next_capture;
++        let selected = source;
++        let retries = dvt_retries;
++        let capture = async {
++            if matches!(selected, CaptureSource::Switching | CaptureSource::Instruments) {
++                tokio::time::sleep_until(capture_at).await;
++                let (reply, result) = tokio::sync::oneshot::channel();
++                let attempt = async {
++                    request.send(reply).await.map_err(|_| CaptureSource::Disconnected)?;
++                    result.await.map_err(|_| CaptureSource::Disconnected)?
++                };
++                let result = tokio::time::timeout(Duration::from_secs(24), attempt).await
++                    .unwrap_or(Err(CaptureSource::Timeout));
++                match result {
++                    Ok((bytes, size, started)) => return Ok((Some((bytes, size)), CaptureSource::Instruments, Some(started))),
++                    Err(reason) if retry_dvt(selected, reason, retries) => return Ok((None, reason, None)),
++                    Err(reason) => {
++                        // The original service may have closed while waiting for DTX.
++                        let image = match read_screenshot(&mut screen).await {
++                            Ok(image) => image,
++                            Err(_) => {
++                                screen = open_screenshot_service(readiness, adapter, handshake).await?;
++                                read_screenshot(&mut screen).await?
++                            }
++                        };
++                        return Ok((Some(image), reason, None));
++                    }
++                }
++            }
++            tokio::time::sleep_until(capture_at).await;
++            // Reuse the service between frames. Reconnect if iOS closes it.
++            match read_screenshot(&mut screen).await {
++                Ok(frame) => Ok(frame),
++                Err(_) => {
++                    screen = open_screenshot_service(readiness, adapter, handshake).await?;
++                    read_screenshot(&mut screen).await
++                }
++            }.map(|image| (Some(image), selected, None))
++        };
++        tokio::pin!(capture);
++        loop {
++            tokio::select! {
++                biased;
++                _ = cancellation.changed() => break 'probe Ok(()),
++                _ = &mut worker => unreachable!("capture worker never completes"),
++                // The Swift sender checks freshness too. Guard the native queue
++                // while a slow capture is still in flight; do not wait for its timeout.
++                _ = tokio::time::sleep_until(last_valid_frame + FRAME_LIFETIME),
++                    if !input_suspended => {
++                    input_suspended = true;
++                    stable.expire_input();
++                    if controls.suspend_input() {
++                        if let Err(failure) = emitter.input_suspended() {
++                            break 'probe Err(failure);
++                        }
++                        if let Err(failure) = keyboard.detach().await { break 'probe Err(failure); }
++                        if let Err(failure) = release_all_inputs_bounded(
++                            &mut cleanup, &mut universal_hid, NO_KEYBOARD, &mut indigo_hid,
++                        ).await {
++                            break 'probe Err(failure);
++                        }
++                    }
++                }
++                _ = tokio::time::sleep_until(keyboard.idle_at),
++                    if keyboard.connection.is_some() && keyboard.cleanup.pressed_keys.is_empty() => {
++                    if let Err(failure) = keyboard.detach().await { break 'probe Err(failure); }
++                }
++                command = controls.receive() => {
++                    let Some(command) = command else {
++                        break 'probe Err(PublicFailure::new("control_channel_closed",
++                            "png_input", false, "The input channel closed."));
++                    };
++                    // The PNG runtime admits touch, keyboard and cleanup only.
++                    if !png_input_command_allowed(&command) {
++                        break 'probe Err(PublicFailure::new("unsupported_probe_command",
++                            "png_input", false, "This runtime accepts touch, keyboard and cleanup."));
++                    }
++                    if let ControlCommand::Keyboard(intent) = command {
++                        let deadline = last_valid_frame + FRAME_LIFETIME;
++                        let result = keyboard.send(intent, async {
++                            let attach = Box::pin(PngKeyboardHid::connect(
++                                &mut keyboard_adapter, &mut keyboard_handshake));
++                            tokio::time::timeout_at(deadline, attach).await
++                                .map_err(|_| input_service_connection_failed())?
++                        }, || controls.keyboard_allowed() && tokio::time::Instant::now() < deadline).await;
++                        if let Err(failure) = result {
++                            // Registration lost the race with frame expiry. The
++                            // priority timer above suspends and drains stale input.
++                            if tokio::time::Instant::now() < deadline || keyboard.connection.is_some() {
++                                break 'probe Err(failure);
++                            }
++                        }
++                        continue;
++                    }
++                    if matches!(command, ControlCommand::ReleaseAllInput | ControlCommand::HardwareButton(_)) {
++                        if let Err(failure) = keyboard.detach().await { break 'probe Err(failure); }
++                    }
++                    if let Err(failure) = handle_control_command(command, None, 0,
++                        &mut universal_hid, NO_KEYBOARD, &mut indigo_hid,
++                        &mut orientation, &mut cleanup).await {
++                        break 'probe Err(failure);
++                    }
++                }
++                outcome = &mut capture => {
++                    let (image, received, requested) = match outcome {
++                        Ok(capture) => capture,
++                        Err(failure) => break 'probe Err(failure),
++                    };
++                    let Some((screenshot, dimensions)) = image else {
++                        // After a previously good DVT frame, reconnect the camera
++                        // only. Do not resend Home, launch or any pending input.
++                        dvt_retries += 1;
++                        // A timeout did not supply an image. It cannot count as
++                        // evidence or authorize input. On this same DVT path
++                        // preserve only a fully verified display configuration.
++                        if matches!(received, CaptureSource::FirstImageTimeout | CaptureSource::NextImageTimeout) {
++                            stable.expire_input();
++                        } else {
++                            stable = FrameStability::default();
++                        }
++                        if controls.suspend_input() {
++                            input_suspended = true;
++                            if let Err(failure) = emitter.input_suspended() {
++                                break 'probe Err(failure);
++                            }
++                            if let Err(failure) = keyboard.detach().await { break 'probe Err(failure); }
++                            if let Err(failure) = release_all_inputs_bounded(
++                                &mut cleanup, &mut universal_hid, NO_KEYBOARD, &mut indigo_hid,
++                            ).await {
++                                break 'probe Err(failure);
++                            }
++                        }
++                        next_capture = tokio::time::Instant::now()
++                            + Duration::from_millis(250 * u64::from(dvt_retries));
++                        break;
++                    };
++                    let after = match stage(INPUT_TIMEOUT, orientation_state_failed(),
++                        orientation.current_orientation()).await {
++                        Ok(state) => state,
++                        Err(failure) => break 'probe Err(failure),
++                    };
++                    let now = std::time::Instant::now();
++                    // Record a failure only on the actual DVT -> CoreDevice transition,
++                    // not on every subsequent fallback frame carrying that reason.
++                    if matches!(selected, CaptureSource::Switching | CaptureSource::Instruments)
++                        && received != CaptureSource::Instruments {
++                        recovery.failed(now);
++                    }
++                    if received != source {
++                        stable = FrameStability::default();
++                        source = received;
++                    }
++                    // A delayed screenshot cannot acquire a new lease by
++                    // merely reaching the decoder. Retain only geometry evidence.
++                    let age = requested.map(|t| t.elapsed()).unwrap_or_default();
++                    let late = age >= FRAME_LIFETIME;
++                    let mut ready = stable.qualify(dimensions, &previous_orientation, &after, age);
++                    if ready {
++                        let decision = recovery.frame(source, axes_conflict(dimensions, &after), now);
++                        if decision == FrameDecision::ProbeDvt {
++                            stable = FrameStability::default();
++                            source = CaptureSource::Switching;
++                        }
++                        ready = decision == FrameDecision::Publish;
++                    }
++                    if ready {
++                        dvt_retries = 0;
++                        if let Err(failure) = publish_probe_screenshot(emitter, screenshot, dimensions, &after) {
++                            break 'probe Err(failure);
++                        }
++                        last_valid_frame = tokio::time::Instant::now();
++                        if input_suspended {
++                            controls.enable_input();
++                            if let Err(failure) = emitter.input_ready() {
++                                break 'probe Err(failure);
++                            }
++                            input_suspended = false;
++                        }
++                    } else if controls.suspend_input() {
++                        input_suspended = true;
++                        if let Err(failure) = emitter.input_suspended() {
++                            break 'probe Err(failure);
++                        }
++                        if let Err(failure) = keyboard.detach().await { break 'probe Err(failure); }
++                        if let Err(failure) = release_all_inputs_bounded(
++                            &mut cleanup, &mut universal_hid, NO_KEYBOARD, &mut indigo_hid,
++                        ).await {
++                            break 'probe Err(failure);
++                        }
++                    }
++                    previous_orientation = after;
++                    // Limit service setup churn on the isolated DVT path.
++                    let delay = capture_gap(source, age);
++                    next_capture = tokio::time::Instant::now() + Duration::from_millis(delay);
++                    break;
++                }
++            }
++        }
++    };
++    let _ = keyboard.detach().await;
++    cleanup_inputs(&mut cleanup, &mut universal_hid, NO_KEYBOARD, &mut indigo_hid).await;
++    result
++}
++
++// The pinned API has no unregister call. Zeroing a HID report releases keys,
++// but leaves a hardware keyboard attached. Own that registration on a separate
++// connection so dropping it never tears down the touchscreen or paired tunnel.
++struct PngKeyboardHid {
++    client: UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,
++    id: u64,
++}
++
++// Local registration lifetime only. This cannot tell whether iPadOS has
++// displayed the software keyboard or which app has focus.
++static REGISTERED_KEYBOARDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++#[unsafe(no_mangle)]
++pub extern "C" fn skydive_keyboard_registered() -> bool {
++    REGISTERED_KEYBOARDS.load(std::sync::atomic::Ordering::Relaxed) != 0
++}
++
++impl Drop for PngKeyboardHid {
++    fn drop(&mut self) {
++        REGISTERED_KEYBOARDS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++impl PngKeyboardHid {
++    async fn connect(adapter: &mut tcp::handle::AdapterHandle,
++                     handshake: &mut RsdHandshake) -> Result<Self, PublicFailure> {
++        let mut client = UniversalHidServiceClient::connect_rsd(adapter, handshake).await
++            .map_err(|_| input_service_connection_failed())?;
++        let id = client.create_keyboard_service(&KeyboardServiceConfiguration::default()).await
++            .map_err(|_| input_service_connection_failed())?;
++        REGISTERED_KEYBOARDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        let keyboard = Self { client, id };
++        // Preserve the device registration delay before the first key of a burst.
++        tokio::time::sleep(Duration::from_millis(300)).await;
++        Ok(keyboard)
++    }
++}
++
++impl KeyboardStateSink for PngKeyboardHid {
++    async fn replace(&mut self, pressed: BTreeSet<KeyboardUsage>) -> Result<(), HidError> {
++        self.client.set_keyboard_usages(self.id, pressed, None).await
++    }
++}
++
++struct PngKeyboard<S> {
++    connection: Option<S>,
++    cleanup: InputCleanupState,
++    idle_at: tokio::time::Instant,
++}
++
++impl<S: KeyboardStateSink> PngKeyboard<S> {
++    fn new() -> Self {
++        Self { connection: None, cleanup: InputCleanupState::default(),
++               idle_at: tokio::time::Instant::now() }
++    }
++
++    async fn send(&mut self, intent: KeyboardIntent,
++                  connect: impl Future<Output = Result<S, PublicFailure>>,
++                  allowed: impl Fn() -> bool) -> Result<(), PublicFailure> {
++        if intent == KeyboardIntent::CancelAll || !allowed() {
++            return self.detach().await;
++        }
++        if self.connection.is_none() {
++            self.connection = Some(connect.await?);
++        }
++        // A pause, app switch or expired frame during setup invalidates even
++        // the first character. Do not replay it on the next attachment.
++        if !allowed() { return self.detach().await; }
++        if let Some(sink) = &mut self.connection {
++            handle_keyboard_intent_with_sink(intent, &mut self.cleanup, sink).await?;
++            self.idle_at = tokio::time::Instant::now() + Duration::from_millis(650);
++        }
++        Ok(())
++    }
++
++    async fn detach(&mut self) -> Result<(), PublicFailure> {
++        self.cleanup.pressed_keys.clear();
++        if let Some(mut sink) = self.connection.take() {
++            tokio::time::timeout(INPUT_CLEANUP_TIMEOUT, sink.replace(BTreeSet::new())).await
++                .map_err(|_| PublicFailure::new("input_cleanup_timeout", "input_cleanup", true,
++                    "Keyboard release timed out."))?
++                .map_err(|e| classify_hid_error(e, "input_cleanup"))?;
++        }
++        Ok(())
++    }
++}
++
++fn publish_probe_screenshot(
++    emitter: &EventEmitter,
++    screenshot: Vec<u8>,
++    dimensions: crate::png::PngDimensions,
++    after: &OrientationState,
++) -> Result<(), PublicFailure> {
++    let mut geometry = DhDisplayGeometry {
++        pixel_width: dimensions.width,
++        pixel_height: dimensions.height,
++        orientation: DhOrientation::Unknown as u32,
++        non_flat_orientation: DhOrientation::Unknown as u32,
++        orientation_locked: 0,
++        reserved: [0; 7],
++    };
++    update_geometry_orientation(&mut geometry, after)?;
++    emitter.display_geometry(geometry)?;
++    emitter.screenshot(screenshot, dimensions)?;
++    emitter.phase(DhConnectionPhase::Ready, DhSessionState::Connected)
++}
++
++// These codes are also displayed in FrameSample.swift. Errors are fixed labels,
++// never transport payloads. A failed initial switch still falls back immediately.
++#[repr(u8)]
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum CaptureSource {
++    CoreDevice = 0, Switching = 1, Instruments = 2, Missing = 3,
++    Connect = 4, Channel = 5, Capture = 6, InvalidPng = 7, Timeout = 8, Disconnected = 9,
++    Greeting = 10, ConnectTimeout = 11, GreetingTimeout = 12, ChannelTimeout = 13,
++    FirstImageTimeout = 14, NextImageTimeout = 15, Video = 16,
++}
++
++// Count against the retry budget until a validated new image restores input.
++// A missing service, closed worker or outer timeout cannot be retried here.
++fn retry_dvt(source: CaptureSource, reason: CaptureSource, retries: u8) -> bool {
++    source == CaptureSource::Instruments && retries < 2 && matches!(reason,
++        CaptureSource::Connect | CaptureSource::ConnectTimeout | CaptureSource::GreetingTimeout |
++        CaptureSource::Channel | CaptureSource::ChannelTimeout | CaptureSource::Capture |
++        CaptureSource::FirstImageTimeout | CaptureSource::NextImageTimeout)
++}
++
++// Routing state is separate from the last error displayed as CaptureSource.
++#[derive(PartialEq, Eq, Debug)]
++enum FrameDecision { Publish, Hold, ProbeDvt }
++
++#[derive(Default)]
++struct DvtRecovery {
++    next: Option<std::time::Instant>,
++    failures: u8,
++}
++
++impl DvtRecovery {
++    fn failed(&mut self, now: std::time::Instant) {
++        let delay = 2u64 << self.failures.min(3); // 2, 4, 8, then 16 s
++        self.next = Some(now + Duration::from_secs(delay));
++        self.failures = self.failures.saturating_add(1);
++    }
++
++    // Called only after the dimensions and physical orientation have been
++    // stable for 3 samples. Never guess the rotation or wake input on a mismatch.
++    fn frame(&mut self, source: CaptureSource, mismatch: bool,
++             now: std::time::Instant) -> FrameDecision {
++        use CaptureSource::*;
++        if !mismatch {
++            if source == Instruments { *self = Self::default(); }
++            return FrameDecision::Publish;
++        }
++        let eligible = matches!(source, CoreDevice | Connect | Channel | Capture |
++            Timeout | ConnectTimeout | GreetingTimeout | ChannelTimeout |
++            FirstImageTimeout | NextImageTimeout);
++        if eligible && self.next.is_none_or(|due| now >= due) {
++            FrameDecision::ProbeDvt
++        } else {
++            FrameDecision::Hold
++        }
++    }
++}
++
++const FRAME_LIFETIME: Duration = Duration::from_millis(1500);
++
++// Keep the idle gap for cheap captures. Slow transfers already pace their
++// own service setup. Start the next request promptly, still one at a time.
++fn capture_gap(source:CaptureSource, age:Duration) -> u64 {
++    match source {
++        CaptureSource::Instruments if age >= Duration::from_millis(650) => 25,
++        CaptureSource::Instruments => 180,
++        _ => 65,
++    }
++}
++
++type ScreenReply = tokio::sync::oneshot::Sender<
++    Result<(Vec<u8>, crate::png::PngDimensions, tokio::time::Instant), CaptureSource>
++>;
++
++async fn instruments_capture(mut adapter: tcp::handle::AdapterHandle, mut handshake: RsdHandshake,
++                             mut rx: tokio::sync::mpsc::Receiver<ScreenReply>) {
++    use idevice::dvt::{remote_server::RemoteServerClient, screenshot::ScreenshotClient, message::AuxValue};
++    use tokio::time::timeout;
++    // Some iPads return a valid first image, then stall on the same DTX
++    // channel. Reuse the paired tunnel, but drop the reader and channel
++    // after each image. There is only one outstanding request at a time.
++    let mut first = true;
++    while let Some(reply) = rx.recv().await {
++        let attempt = async {
++            if !handshake.services.contains_key(RemoteServerClient::rsd_service_name().as_ref()) {
++                return Err(CaptureSource::Missing);
++            }
++            let mut server = timeout(Duration::from_secs(3),
++                RemoteServerClient::connect_rsd(&mut adapter, &mut handshake)).await
++                .map_err(|_| CaptureSource::ConnectTimeout)?
++                .map_err(|_| CaptureSource::Connect)?;
++
++            // Match the DTX greeting in idevice's RSD client. Consume the daemon's
++            // capabilities on channel zero before asking for the screenshot service.
++            let mut caps = plist::Dictionary::new();
++            caps.insert("com.apple.private.DTXBlockCompression".into(), 0i64.into());
++            caps.insert("com.apple.private.DTXConnection".into(), 1i64.into());
++            let hello = async {
++                server.root_channel().call_method(Some("_notifyOfPublishedCapabilities:"),
++                    Some(vec![AuxValue::archived_value(plist::Value::Dictionary(caps))]), false).await?;
++                server.read_message(0).await
++            };
++            let greeting = timeout(Duration::from_secs(3), hello).await
++                .map_err(|_| CaptureSource::GreetingTimeout)?
++                .map_err(|_| CaptureSource::Greeting)?;
++            if greeting.data.as_ref().and_then(plist::Value::as_string) != Some("_notifyOfPublishedCapabilities:") {
++                return Err(CaptureSource::Greeting);
++            }
++            let mut camera = timeout(Duration::from_secs(3), ScreenshotClient::new(&mut server)).await
++                .map_err(|_| CaptureSource::ChannelTimeout)?
++                .map_err(|_| CaptureSource::Channel)?;
++            let wait = if first { 8 } else { 4 };
++            let reason = if first { CaptureSource::FirstImageTimeout } else { CaptureSource::NextImageTimeout };
++            let started = tokio::time::Instant::now();
++            let bytes = timeout(Duration::from_secs(wait), camera.take_screenshot()).await
++                .map_err(|_| reason)?.map_err(|_| CaptureSource::Capture)?;
++            let size = validate_png(&bytes).map_err(|_| CaptureSource::InvalidPng)?;
++            Ok((bytes, size, started))
++        };
++        let result = attempt.await;
++        // Classify the next attempt separately when reopening after failure.
++        first = result.is_err();
++        // If the owner timed out, discard this reply. A late reply cannot satisfy
++        // a new request; keep serving the next one until the session closes.
++        let _ = reply.send(result);
++    }
++    std::future::pending().await
++}
++
++fn axes_conflict(d:crate::png::PngDimensions, state:&OrientationState) -> bool {
++    let Ok(o) = effective_orientation(&state.orientation,&state.non_flat_orientation) else { return false };
++    matches!(o, DhOrientation::LandscapeLeft | DhOrientation::LandscapeRight) != (d.width > d.height)
++}
++
++// A panel-order PNG can be wide in portrait. Require three stable samples
++// instead of guessing orientation from IHDR. Swift aligns the actual pixels.
++#[derive(Default)]
++struct FrameStability {
++    last: Option<(u32,u32,u32,bool)>,
++    count: u8,
++}
++impl FrameStability {
++    // Expiry revokes input, not the last verified display configuration.
++    // Never retain a partial warmup, image, command, or HID state here.
++    fn expire_input(&mut self) {
++        if self.count < 3 { *self = Self::default(); }
++    }
++
++    fn qualify(&mut self, d:crate::png::PngDimensions, before:&OrientationState,
++               after:&OrientationState, age:Duration) -> bool {
++        if age >= FRAME_LIFETIME {
++            // A slow request can invalidate an old match but cannot establish one.
++            self.expire_input();
++            if self.count >= 3 && !self.accept(d, before, after) { *self = Self::default(); }
++            return false;
++        }
++        self.accept(d, before, after)
++    }
++
++    fn accept(&mut self, d: crate::png::PngDimensions,
++              before: &OrientationState, after: &OrientationState) -> bool {
++        let a = effective_orientation(&before.orientation,&before.non_flat_orientation).ok();
++        let b = effective_orientation(&after.orientation,&after.non_flat_orientation).ok();
++        if a.is_none() || a != b || before.locked != after.locked ||
++           d.width < 2 || d.height < 2 || d.width == d.height {
++            *self = Self::default();
++            return false;
++        }
++        let key = (d.width as u32,d.height as u32,b.unwrap() as u32,after.locked);
++        if self.last != Some(key) {
++            self.last = Some(key);
++            self.count = 0;
++        }
++        self.count = self.count.saturating_add(1);
++        self.count >= 3
++    }
++}
++
++fn png_input_command_allowed(command: &ControlCommand) -> bool {
++    matches!(command, ControlCommand::Touch(_) | ControlCommand::Keyboard(_) |
++                     ControlCommand::HardwareButton(crate::model::HardwareButtonIntent {
++                         button: DhHardwareButton::Home, phase: DhButtonPhase::Tap
++                     }) | ControlCommand::ReleaseAllInput)
++}
++
++#[cfg(test)]
++mod png_input_tests {
++    use super::*;
++    #[test]
++    fn bounded_dvt_recovery_only_after_success() {
++        use CaptureSource::*;
++        for reason in [Capture, NextImageTimeout, Connect, ChannelTimeout] {
++            assert!(!retry_dvt(Switching, reason, 0));
++            assert!(retry_dvt(Instruments, reason, 0));
++            assert!(retry_dvt(Instruments, reason, 1));
++            assert!(!retry_dvt(Instruments, reason, 2));
++        }
++        for reason in [Missing, Timeout, Disconnected, InvalidPng, Greeting] {
++            assert!(!retry_dvt(Instruments, reason, 0));
++        }
++    }
++
++    #[test]
++    fn mismatched_fallback_reacquires_dvt_but_never_enables_input() {
++        use CaptureSource::*;
++        use FrameDecision::*;
++        let start = std::time::Instant::now();
++        let mut r = DvtRecovery::default();
++        assert_eq!(r.frame(CoreDevice, true, start), ProbeDvt);
++        assert_eq!(r.frame(Instruments, false, start), Publish);
++        r.failed(start);
++        assert_eq!(r.frame(NextImageTimeout, true, start), Hold);
++        assert_eq!(r.frame(NextImageTimeout, false, start), Publish); // viable fallback
++        let next = start + Duration::from_secs(2);
++        assert_eq!(r.frame(NextImageTimeout, true, next), ProbeDvt);
++        r.failed(next);
++        assert_eq!(r.frame(FirstImageTimeout, true, next + Duration::from_secs(3)), Hold);
++        assert_eq!(r.frame(FirstImageTimeout, true, next + Duration::from_secs(4)), ProbeDvt);
++        assert_eq!(r.frame(Instruments, true, next), Hold);
++        assert_eq!(r.frame(Instruments, false, next), Publish);
++        assert!(r.next.is_none());
++        for permanent in [Missing, Disconnected, InvalidPng, Greeting] {
++            assert_eq!(r.frame(permanent, true, start), Hold);
++        }
++        for _ in 0..32 { r.failed(start); }
++        assert_eq!(r.frame(Timeout, true, start + Duration::from_secs(15)), Hold);
++        assert_eq!(r.frame(Timeout, true, start + Duration::from_secs(16)), ProbeDvt);
++    }
++
++    #[test]
++    fn home_recovery_requires_three_new_usable_samples_before_input() {
++        let o = OrientationState { orientation: Orientation::LandscapeLeft,
++            non_flat_orientation: Orientation::LandscapeLeft, locked: false };
++        let wide = crate::png::PngDimensions { width: 2420, height: 1668 };
++        let tall = crate::png::PngDimensions { width: 1668, height: 2420 };
++        let mut gate = FrameStability::default();
++        let mut policy = DvtRecovery::default();
++        let now = std::time::Instant::now();
++        policy.failed(now); // Home -> DVT timeout -> CoreDevice
++        for i in 0..5 {
++            let fresh = gate.accept(tall, &o, &o);
++            if fresh {
++                assert_eq!(policy.frame(CaptureSource::NextImageTimeout,
++                    axes_conflict(tall, &o), now), FrameDecision::Hold);
++            } else { assert!(i < 2); }
++        }
++        assert_eq!(policy.frame(CaptureSource::NextImageTimeout, true,
++            now + Duration::from_secs(2)), FrameDecision::ProbeDvt);
++        // A source change always needs three samples, unlike age-only suspension.
++        gate = FrameStability::default();
++        assert!(!gate.accept(wide, &o, &o));
++        assert!(!gate.accept(wide, &o, &o));
++        assert!(gate.accept(wide, &o, &o));
++        assert_eq!(policy.frame(CaptureSource::Instruments,
++            axes_conflict(wide, &o), now), FrameDecision::Publish);
++    }
++
++    #[test]
++    fn home_stall_recovers_only_on_a_fresh_image_of_the_same_display() {
++        let state = |o:Orientation| OrientationState { orientation:o.clone(), non_flat_orientation:o, locked:false };
++        let left = state(Orientation::LandscapeLeft);
++        let right = state(Orientation::LandscapeRight);
++        let wide = crate::png::PngDimensions { width:2420,height:1668 };
++        let tall = crate::png::PngDimensions { width:1668,height:2420 };
++        let ms = Duration::from_millis;
++        let mut gate = FrameStability::default();
++        for i in 1..=14 { assert_eq!(gate.qualify(wide,&left,&left,ms(158)), i >= 3); }
++        gate.expire_input();
++        assert!(!gate.qualify(wide,&left,&left,ms(4239)));
++        assert!(gate.qualify(wide,&left,&left,ms(1211)));
++        assert_eq!(capture_gap(CaptureSource::Instruments,ms(1211)),25);
++        assert_eq!(capture_gap(CaptureSource::Instruments,ms(158)),180);
++        gate.expire_input();
++        assert!(!gate.qualify(wide,&left,&left,ms(1500)));
++        assert!(!gate.qualify(wide,&left,&right,ms(100)));
++        for i in 1..=3 { assert_eq!(gate.qualify(wide,&right,&right,ms(150)),i==3); }
++        gate.expire_input();
++        assert!(!gate.qualify(tall,&right,&right,ms(100)));
++        assert!(!gate.qualify(wide,&right,&right,ms(100)));
++        gate.expire_input();
++        for i in 1..=3 { assert_eq!(gate.qualify(wide,&right,&right,ms(100)),i==3); }
++        let mut locked = state(Orientation::LandscapeRight);
++        locked.locked = true;
++        assert!(!gate.qualify(wide,&right,&locked,ms(4200)));
++        for i in 1..=3 { assert_eq!(gate.qualify(wide,&locked,&locked,ms(150)),i==3); }
++    }
++
++    #[test]
++    fn screenshot_requires_stable_orientation_and_matching_dimensions() {
++        fn state(orientation: Orientation) -> OrientationState {
++            OrientationState {
++                orientation: orientation.clone(),
++                non_flat_orientation: orientation,
++                locked: false,
++            }
++        }
++        let left = state(Orientation::LandscapeLeft);
++        let right = state(Orientation::LandscapeRight);
++        let portrait = state(Orientation::Portrait);
++        let wide = crate::png::PngDimensions { width: 2400, height: 1000 };
++        let tall = crate::png::PngDimensions { width: 1000, height: 2400 };
++        assert!(axes_conflict(wide,&portrait));
++        assert!(axes_conflict(wide,&state(Orientation::PortraitUpsideDown)));
++        assert!(axes_conflict(tall,&left) && axes_conflict(tall,&right));
++        assert!(!axes_conflict(tall,&portrait) && !axes_conflict(wide,&left) && !axes_conflict(wide,&right));
++        let mut gate = FrameStability::default();
++        let panel = crate::png::PngDimensions { width: 2420, height: 1668 };
++        for (image, orientation) in [(panel, &portrait), (tall, &portrait),
++                (wide, &left), (wide, &right), (tall, &right)] {
++            assert!(!gate.accept(image,orientation,orientation));
++            assert!(!gate.accept(image,orientation,orientation));
++            assert!(gate.accept(image,orientation,orientation));
++            assert!(gate.accept(image,orientation,orientation));
++        }
++        assert!(!gate.accept(wide,&left,&right));
++        assert!(!gate.accept(wide,&right,&right));
++        assert!(!gate.accept(panel,&portrait,&portrait));
++        assert!(!gate.accept(panel,&portrait,&portrait));
++        assert!(gate.accept(panel,&portrait,&portrait));
++        let mut locked = state(Orientation::Portrait);
++        locked.locked = true;
++        assert!(!gate.accept(panel,&portrait,&locked));
++    }
++
++    #[tokio::test]
++    async fn keyboard_detaches_between_bursts_and_cancels_modifiers() {
++        use std::{cell::RefCell, rc::Rc};
++        #[derive(Default)]
++        struct State { opens: usize, drops: usize, reports: Vec<Vec<u8>> }
++        struct Sink(Rc<RefCell<State>>);
++        impl Drop for Sink {
++            fn drop(&mut self) { self.0.borrow_mut().drops += 1; }
++        }
++        impl KeyboardStateSink for Sink {
++            async fn replace(&mut self, pressed: BTreeSet<KeyboardUsage>) -> Result<(), HidError> {
++                self.0.borrow_mut().reports.push(pressed.into_iter().map(KeyboardUsage::raw).collect());
++                Ok(())
++            }
++        }
++        let state = Rc::new(RefCell::new(State::default()));
++        let connect = || async {
++            state.borrow_mut().opens += 1;
++            Ok(Sink(state.clone()))
++        };
++        let mut keyboard = PngKeyboard::new();
++        keyboard.send(KeyboardIntent::CancelAll, connect(), || true).await.unwrap();
++        assert_eq!(state.borrow().opens, 0);
++        let tap = KeyboardIntent::Tap { usage: 44, modifiers: 1 };
++        keyboard.send(tap, connect(), || true).await.unwrap();
++        let first_idle = keyboard.idle_at;
++        keyboard.send(KeyboardIntent::Tap { usage: 4, modifiers: 0 }, connect(), || true).await.unwrap();
++        assert!(keyboard.idle_at > first_idle);
++        assert_eq!(state.borrow().opens, 1);
++        assert_eq!(state.borrow().reports, vec![vec![44,224],vec![],vec![4],vec![]]);
++        keyboard.detach().await.unwrap();
++        assert_eq!(state.borrow().drops, 1);
++        keyboard.send(KeyboardIntent::Down { usage: 44, modifiers: 8 }, connect(), || true).await.unwrap();
++        keyboard.send(KeyboardIntent::CancelAll, connect(), || true).await.unwrap();
++        assert_eq!(state.borrow().opens, 2);
++        assert_eq!(state.borrow().drops, 2);
++        assert!(keyboard.cleanup.pressed_keys.is_empty());
++        assert_eq!(state.borrow().reports.last(), Some(&vec![]));
++        let before = state.borrow().reports.len();
++        keyboard.send(tap, connect(), || state.borrow().opens < 3).await.unwrap();
++        assert_eq!(state.borrow().drops, 3);
++        assert_eq!(&state.borrow().reports[before..], &[Vec::<u8>::new()]);
++        keyboard.send(tap, connect(), || true).await.unwrap();
++        keyboard.detach().await.unwrap();
++        assert_eq!(state.borrow().drops, 4);
++    }
++
++    #[test]
++    fn admits_gestures_keyboard_cleanup_but_not_video() {
++        for intent in [TouchIntent::Down { x: 1, y: 2 }, TouchIntent::Move { x: 2, y: 3 },
++                       TouchIntent::Up { x: 2, y: 3 }, TouchIntent::Cancel, TouchIntent::Tap { x: 1, y: 2 }] {
++            assert!(png_input_command_allowed(&ControlCommand::Touch(intent)));
++        }
++        assert!(png_input_command_allowed(&ControlCommand::Keyboard(KeyboardIntent::Tap { usage: 4, modifiers: 0 })));
++        assert!(png_input_command_allowed(&ControlCommand::ReleaseAllInput));
++        assert!(!png_input_command_allowed(&ControlCommand::VideoNegotiation));
++        assert!(!png_input_command_allowed(&ControlCommand::Rotate(RotationIntent::Left)));
++        assert!(!png_input_command_allowed(&ControlCommand::VideoControlDatagram(crate::model::VideoControlDatagram { bytes: vec![] })));
++    }
+ }
+ 
+ fn nonzero_video_ssrc(identifier: uuid::Uuid) -> u32 {
+@@ -737,7 +1493,7 @@
+                 let trace_label = input_trace_label(&command);
+                 if let Err(failure) = handle_control_command(
+                         command,
+-                        &video_udp,
++                        Some(&video_udp),
+                         VIDEO_SENDER_PORT,
+                         &mut universal_hid,
+                         keyboard_service_id,
+@@ -1127,7 +1883,7 @@
+ #[allow(clippy::too_many_arguments)]
+ async fn handle_control_command(
+     command: ControlCommand,
+-    video_udp: &tcp::handle::UdpSocketHandle,
++    video_udp: Option<&tcp::handle::UdpSocketHandle>,
+     remote_video_port: u16,
+     universal_hid: &mut UniversalHidServiceClient<Box<dyn idevice::ReadWrite>>,
+     keyboard_service_id: u64,
+@@ -1137,6 +1893,7 @@
+ ) -> Result<(), PublicFailure> {
+     match command {
+         ControlCommand::VideoControlDatagram(datagram) => video_udp
++            .ok_or_else(video_control_delivery_failed)?
+             .send_to(remote_video_port, datagram.bytes)
+             .await
+             .map_err(|_| video_control_delivery_failed()),
+--- a/Sources/DeviceHubLive/DeviceHubNativeInputMarshaller.swift
++++ b/Sources/DeviceHubLive/DeviceHubNativeInputMarshaller.swift
+@@ -74,6 +74,7 @@
+ enum DeviceHubNativeRemoteOperation: Equatable, Sendable {
+     case controlStream
+     case pairVerify
++    case screenshotProbe
+ 
+     fileprivate var nativeValue: DhRemoteOperation {
+         switch self {
+@@ -81,6 +82,8 @@
+             DH_REMOTE_OPERATION_CONTROL_STREAM
+         case .pairVerify:
+             DH_REMOTE_OPERATION_PAIR_VERIFY
++        case .screenshotProbe:
++            DH_REMOTE_OPERATION_SCREENSHOT_PROBE
+         }
+     }
+ 
+@@ -88,7 +91,7 @@
+         switch self {
+         case .controlStream:
+             true
+-        case .pairVerify:
++        case .pairVerify, .screenshotProbe:
+             false
+         }
+     }
+--- a/Sources/DeviceHubLive/DeviceHubNativeSessionClient.swift
++++ b/Sources/DeviceHubLive/DeviceHubNativeSessionClient.swift
+@@ -9,8 +9,8 @@
+     /// Construction only validates the linked ABI. It does not read or change
+     /// pairing records, credentials, profiles, signing state, or any device.
+     @MainActor
+-    static func deviceHubLive() throws -> Self {
+-        try DeviceHubNativeSessionFactory(environment: .live).client
++    static func deviceHubLive(probeScreenshots: Bool = false) throws -> Self {
++        try DeviceHubNativeSessionFactory(environment: .live, probeScreenshots: probeScreenshots).client
+     }
+ }
+ 
+@@ -28,12 +28,13 @@
+     private enum ControlOnlySessionCreation {
+         case pairing(NativePairingSessionRequest)
+         case pairVerify(NativeRemoteSessionRequest)
++        case screenshotProbe(NativeRemoteSessionRequest)
+ 
+         var generation: SessionGeneration {
+             switch self {
+             case let .pairing(request):
+                 request.generation
+-            case let .pairVerify(request):
++            case let .pairVerify(request), let .screenshotProbe(request):
+                 request.generation
+             }
+         }
+@@ -44,6 +45,8 @@
+             switch self {
+             case let .pairing(request):
+                 try await executor.createPairing(request)
++            case let .screenshotProbe(request):
++                try await executor.createRemote(request, operation: .screenshotProbe)
+             case let .pairVerify(request):
+                 try await executor.createRemote(
+                     request,
+@@ -70,6 +73,7 @@
+     private static let eventBufferCapacity = 64
+ 
+     private let environment: Environment
++    private let probeScreenshots: Bool
+     private let nativeCapabilities: NativeSessionCapabilities
+ 
+     var client: NativeSessionClient {
+@@ -97,7 +101,8 @@
+         )
+     }
+ 
+-    init(environment: Environment) throws {
++    init(environment: Environment, probeScreenshots: Bool = false) throws {
++        self.probeScreenshots = probeScreenshots
+         let rawCapabilities = environment.functions.capabilities()
+         _ = try DeviceHubNativeABI(
+             version: environment.functions.abiVersion(),
+@@ -120,6 +125,9 @@
+     private func makeRemoteSession(
+         _ request: NativeRemoteSessionRequest
+     ) async throws(NativeSessionFailure) -> NativeSession {
++        if probeScreenshots {
++            return try await makeControlOnlySession(.screenshotProbe(request))
++        }
+         let relay = DeviceHubNativeSessionRelay()
+         let videoBridge: NativeVideoEventBridge
+         do {
+@@ -144,10 +152,9 @@
+             generation: request.generation,
+             context: context,
+             relay: relay,
+-            avConference: nil,
+             cleanupSurface: {}
+         )
+-        guard bind(relay, context: context, executor: executor) else {
++        guard bind(relay, executor: executor) else {
+             try await rollback(
+                 executor,
+                 preserving: Self.invalidStateFailure
+@@ -229,10 +236,9 @@
+             generation: creation.generation,
+             context: context,
+             relay: relay,
+-            avConference: nil,
+             cleanupSurface: {}
+         )
+-        guard bind(relay, context: context, executor: executor) else {
++        guard bind(relay, executor: executor) else {
+             try await rollback(
+                 executor,
+                 preserving: Self.invalidStateFailure
+@@ -278,6 +284,7 @@
+                 case .displayFirstFrame,
+                      .displayGeometry,
+                      .inputReady,
++                     .inputSuspended,
+                      .pairingCode,
+                      .pairingListenerReady,
+                      .phaseChanged,
+@@ -299,7 +306,6 @@
+         generation: SessionGeneration,
+         context: DeviceHubNativeCallbackContext,
+         relay: DeviceHubNativeSessionRelay,
+-        avConference: DeviceHubAVConferenceSession?,
+         cleanupSurface: @escaping @Sendable () async -> Void
+     ) -> DeviceHubNativeSessionExecutor {
+         DeviceHubNativeSessionExecutor(
+@@ -308,20 +314,15 @@
+             context: context,
+             retainedContext: Unmanaged.passRetained(context),
+             relay: relay,
+-            avConference: avConference,
+             cleanupSurface: cleanupSurface
+         )
+     }
+ 
+     private func bind(
+         _ relay: DeviceHubNativeSessionRelay,
+-        context: DeviceHubNativeCallbackContext,
+         executor: DeviceHubNativeSessionExecutor
+     ) -> Bool {
+         relay.bind(
+-            receiverEvent: { [weak context] event in
+-                context?.handleReceiverEvent(event)
+-            },
+             videoControl: { [weak executor] datagram in
+                 executor?.enqueueVideoControl(datagram)
+             },
+--- a/Sources/DeviceHubLive/DeviceHubAVConferenceSession.swift
++++ b/Sources/DeviceHubLive/DeviceHubAVConferenceSession.swift
+@@ -1,18 +1,10 @@
+-import DeviceHubPrivateMedia
+ import Foundation
+ 
+-/// One-time routing bridge created before either side of a native session.
+-///
+-/// AVConference handlers capture this relay weakly. Binding closures later
+-/// avoids a receiver/context ownership cycle while preserving callback order.
+ final class DeviceHubNativeSessionRelay: @unchecked Sendable {
+-    typealias ReceiverEventHandler =
+-        @Sendable (DHAVConferenceReceiverEvent) -> Void
+     typealias VideoNegotiationHandler = @Sendable (Bool) -> Void
+     typealias VideoControlHandler = @Sendable (Data) -> Void
+ 
+     private struct Handlers {
+-        var receiverEvent: ReceiverEventHandler?
+         var videoControl: VideoControlHandler?
+         var videoNegotiation: VideoNegotiationHandler?
+     }
+@@ -22,30 +14,20 @@
+ 
+     /// Installs both routes exactly once.
+     func bind(
+-        receiverEvent: @escaping ReceiverEventHandler,
+         videoControl: @escaping VideoControlHandler,
+         videoNegotiation: @escaping VideoNegotiationHandler
+     ) -> Bool {
+         lock.lock()
+         defer { lock.unlock() }
+         guard
+-            handlers.receiverEvent == nil,
+             handlers.videoControl == nil,
+             handlers.videoNegotiation == nil
+         else {
+             return false
+         }
+-        handlers.receiverEvent = receiverEvent
+         handlers.videoControl = videoControl
+         handlers.videoNegotiation = videoNegotiation
+         return true
+-    }
+-
+-    func receive(_ event: DHAVConferenceReceiverEvent) {
+-        let operation = lock.withLock {
+-            handlers.receiverEvent
+-        }
+-        operation?(event)
+     }
+ 
+     func sendVideoControl(_ data: Data) {
+@@ -68,132 +50,3 @@
+         }
+     }
+ }
+-
+-/// Serial, single-use wrapper around one retained AVConference receiver.
+-///
+-/// Offer creation, answer configuration, start, datagram ingestion, and
+-/// invalidation all execute on the receiver's callback queue. The wrapper owns
+-/// no Rust handle and never calls back into session teardown.
+-struct DeviceHubAVConferenceSession: @unchecked Sendable {
+-    struct Operations: @unchecked Sendable {
+-        let configureAndStart: (Data) throws -> Void
+-        let ingest: (Data) throws -> Void
+-        let invalidate: () -> Void
+-        let makeOffer: () throws -> Data
+-    }
+-
+-    private let operations: Operations
+-
+-    init(operations: Operations) {
+-        self.operations = operations
+-    }
+-
+-    static func live(
+-        relay: DeviceHubNativeSessionRelay,
+-        queueLabel: String
+-    ) throws -> Self {
+-        try AVConferenceReceiver.validateRuntimeContract()
+-
+-        let queue = DispatchQueue(label: queueLabel)
+-        let receiver = AVConferenceReceiver(
+-            callbackQueue: queue,
+-            outboundDatagramHandler: { [weak relay] datagram in
+-                relay?.sendVideoControl(datagram)
+-            },
+-            eventHandler: { [weak relay] event, error in
+-                traceReceiverFailure(event: event, error: error)
+-                relay?.receive(event)
+-            }
+-        )
+-        return Self(
+-            operations: Operations(
+-                configureAndStart: { answer in
+-                    try queue.sync {
+-                        try receiver.configure(
+-                            withNegotiatorAnswer: answer
+-                        )
+-                        try receiver.start()
+-                    }
+-                },
+-                ingest: { datagram in
+-                    try queue.sync {
+-                        try receiver.ingestInboundDatagram(datagram)
+-                    }
+-                },
+-                invalidate: {
+-                    queue.sync {
+-                        receiver.invalidate()
+-                    }
+-                },
+-                makeOffer: {
+-                    try queue.sync {
+-                        try receiver.makeNegotiatorOffer()
+-                    }
+-                }
+-            )
+-        )
+-    }
+-
+-    func configureAndStart(answer: Data) throws {
+-        try operations.configureAndStart(answer)
+-    }
+-
+-    func ingest(_ datagram: Data) throws {
+-        try operations.ingest(datagram)
+-    }
+-
+-    func invalidate() {
+-        operations.invalidate()
+-    }
+-
+-    func makeOffer() throws -> Data {
+-        try operations.makeOffer()
+-    }
+-}
+-
+-/// Emits only AVConference's documented error classification when an attached
+-/// device console explicitly enables live protocol tracing.
+-private func traceReceiverFailure(
+-    event: DHAVConferenceReceiverEvent,
+-    error: (any Error)?
+-) {
+-    guard
+-        ProcessInfo.processInfo.environment[
+-            "DEVICE_HUB_BOOTSTRAP_TRACE"
+-        ] == "1",
+-        let error
+-    else {
+-        return
+-    }
+-    let nativeError = error as NSError
+-    let operation =
+-        nativeError.userInfo[DHAVConferenceErrorOperationKey] as? String
+-            ?? "none"
+-    let underlyingDomain =
+-        nativeError.userInfo[
+-            DHAVConferenceErrorUnderlyingDomainKey
+-        ] as? String ?? "none"
+-    let underlyingCode =
+-        nativeError.userInfo[
+-            DHAVConferenceErrorUnderlyingCodeKey
+-        ] as? NSNumber
+-    FileHandle.standardOutput.write(
+-        Data(
+-            (
+-                "devicehub.avconference event="
+-                    + String(describing: event)
+-                    + " domain="
+-                    + nativeError.domain
+-                    + " code="
+-                    + String(nativeError.code)
+-                    + " operation="
+-                    + operation
+-                    + " underlying_domain="
+-                    + underlyingDomain
+-                    + " underlying_code="
+-                    + String(underlyingCode?.intValue ?? 0)
+-                    + "\n"
+-            ).utf8
+-        )
+-    )
+-}
+--- a/Sources/DeviceHubLive/DeviceHubNativeCallbackContext.swift
++++ b/Sources/DeviceHubLive/DeviceHubNativeCallbackContext.swift
+@@ -1,7 +1,6 @@
+ import DeviceHubClient
+ import DeviceHubCore
+ import DeviceHubFFI
+-import DeviceHubPrivateMedia
+ import DeviceHubTransport
+ import Foundation
+ import OSLog
+@@ -34,7 +33,6 @@
+         category: "native-session"
+     )
+ 
+-    private let avConference: DeviceHubAVConferenceSession?
+     private var controlDecoder: DeviceHubNativeEventDecoder
+     private let controlContinuation:
+         AsyncThrowingStream<NativeSessionEvent, Error>.Continuation
+@@ -56,18 +54,16 @@
+         controlContinuation:
+         AsyncThrowingStream<NativeSessionEvent, Error>.Continuation,
+         relay: DeviceHubNativeSessionRelay,
+-        avConference: DeviceHubAVConferenceSession? = nil,
+         videoBridge: NativeVideoEventBridge? = nil,
+         now: @escaping @Sendable () -> Date = Date.init
+     ) {
+-        self.avConference = avConference
+         controlDecoder = DeviceHubNativeEventDecoder(
+             generation: generation
+         )
+         self.controlContinuation = controlContinuation
+         self.generation = generation
+         mediaDecoder =
+-            avConference != nil || videoBridge != nil
++            videoBridge != nil
+                 ? DeviceHubNativeMediaEventDecoder(generation: generation)
+                 : nil
+         self.now = now
+@@ -113,6 +109,10 @@
+                 lock.withLock {
+                     currentGeometry = geometry
+                 }
++            } else if case .inputSuspended = event {
++                lock.withLock {
++                    currentGeometry = nil
++                }
+             }
+             switch event {
+             case .cancelled, .completed, .failed:
+@@ -121,21 +121,13 @@
+                 emit(event)
+             }
+ 
+-        case let .videoNegotiationAnswer(answer):
+-            guard let avConference else {
+-                relay.completeVideoNegotiation(succeeded: false)
+-                fail(videoNegotiationFailure(for: nil))
+-                return
+-            }
+-            do {
+-                try avConference.configureAndStart(answer: answer)
+-                relay.completeVideoNegotiation(succeeded: true)
+-            } catch {
+-                let failure = videoNegotiationFailure(for: error)
+-                Self.log(failure, origin: "avconference")
+-                relay.completeVideoNegotiation(succeeded: false)
+-                fail(failure)
+-            }
++        case .videoNegotiationAnswer:
++            relay.completeVideoNegotiation(succeeded: false)
++            fail(NativeSessionFailure(
++                code: "video_receiver_rejected",
++                stage: "video_negotiation",
++                retryable: false
++            ))
+         }
+     }
+ 
+@@ -166,8 +158,8 @@
+         }
+ 
+         switch decoded {
+-        case let .datagram(datagram):
+-            handleDatagram(datagram)
++        case .datagram:
++            fail(videoDatagramFailure)
+ 
+         case let .configuration(configuration):
+             handleConfiguration(configuration)
+@@ -177,21 +169,6 @@
+ 
+         case let .discontinuity(discontinuity):
+             handleDiscontinuity(discontinuity)
+-        }
+-    }
+-
+-    private func handleDatagram(_ datagram: DeviceHubNativeVideoDatagram) {
+-        guard let avConference else {
+-            fail(videoDatagramFailure)
+-            return
+-        }
+-        do {
+-            try avConference.ingest(datagram.bytes)
+-        } catch {
+-            Self.logger.error(
+-                "AVConference rejected an inbound datagram"
+-            )
+-            fail(videoDatagramFailure)
+         }
+     }
+ 
+@@ -319,34 +296,6 @@
+         }
+     }
+ 
+-    func handleReceiverEvent(_ event: DHAVConferenceReceiverEvent) {
+-        DeviceHubNativeTrace.emit(
+-            "receiver_event=\(String(describing: event))"
+-        )
+-        switch event {
+-        case .didStart:
+-            return
+-
+-        case .didStop,
+-             .didFail,
+-             .didReceiveRTPTimeout,
+-             .didReceiveRTCPTimeout:
+-            Self.logger.error(
+-                "AVConference receiver terminated: \(String(describing: event), privacy: .public)"
+-            )
+-            fail(videoStreamFailure)
+-
+-        case .didRecoverFromRTCPTimeout:
+-            return
+-
+-        @unknown default:
+-            Self.logger.error(
+-                "AVConference receiver emitted an unknown terminal event"
+-            )
+-            fail(videoStreamFailure)
+-        }
+-    }
+-
+     func beginClosing() {
+         lock.withLock {
+             guard !isClosing else {
+@@ -511,41 +460,3 @@
+         )
+     }
+ }
+-
+-/// Reduces an AVConference error to a closed operation vocabulary without
+-/// retaining framework messages, payloads, device metadata, or answer bytes.
+-func videoNegotiationFailure(
+-    for error: (any Error)?
+-) -> NativeSessionFailure {
+-    let nativeError = error.map { $0 as NSError }
+-    let operation: String? =
+-        if let nativeError,
+-        nativeError.domain == DHAVConferenceErrorDomain {
+-            nativeError.userInfo[DHAVConferenceErrorOperationKey] as? String
+-        } else {
+-            nil
+-        }
+-    let stage = switch operation {
+-    case "applyNegotiatorAnswer":
+-        "video_apply_answer"
+-    case "generateStreamConfiguration":
+-        "video_generate_configuration"
+-    case "generateStreamOptions":
+-        "video_generate_options"
+-    case "validateInProcessMode":
+-        "video_validate_receiver"
+-    case "createVideoStream":
+-        "video_create_receiver"
+-    case "configureVideoStream":
+-        "video_configure_receiver"
+-    case "start":
+-        "video_start_receiver"
+-    default:
+-        "video_negotiation"
+-    }
+-    return NativeSessionFailure(
+-        code: "video_receiver_rejected",
+-        stage: stage,
+-        retryable: false
+-    )
+-}
+--- a/Sources/DeviceHubLive/DeviceHubNativeSessionExecutor.swift
++++ b/Sources/DeviceHubLive/DeviceHubNativeSessionExecutor.swift
+@@ -15,7 +15,6 @@
+         let failure: NativeSessionFailure?
+     }
+ 
+-    private let avConference: DeviceHubAVConferenceSession?
+     private let cancellationLock = NSLock()
+     private var cancellationTask: Task<NativeSessionFailure?, Never>?
+     private let cleanupSurface: @Sendable () async -> Void
+@@ -41,10 +40,8 @@
+         context: DeviceHubNativeCallbackContext,
+         retainedContext: Unmanaged<DeviceHubNativeCallbackContext>,
+         relay: DeviceHubNativeSessionRelay,
+-        avConference: DeviceHubAVConferenceSession?,
+         cleanupSurface: @escaping @Sendable () async -> Void
+     ) {
+-        self.avConference = avConference
+         self.cleanupSurface = cleanupSurface
+         self.context = context
+         self.functions = functions
+@@ -209,7 +206,7 @@
+     }
+ 
+     /// Enqueues one receiver-originated RTCP datagram without blocking the
+-    /// AVConference callback queue.
++    /// callback queue.
+     func enqueueVideoControl(_ datagram: Data) {
+         queue.async { [weak self] in
+             guard
+@@ -363,7 +360,6 @@
+ 
+         isClosing = true
+         context.beginClosing()
+-        avConference?.invalidate()
+ 
+         var firstFailure = teardownFailure
+         if let handle {
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemoteSessionOperation.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/RemoteSessionOperation.swift
+@@ -233,6 +233,11 @@
+                 try emit(.hidReadinessChanged(.ready))
+             }
+ 
++        case .inputSuspended:
++            didEmitHIDReadiness = false
++            displayGeometry = nil
++            try emit(.hidReadinessChanged(.unavailable))
++
+         case let .displayGeometry(geometry):
+             displayGeometry = geometry
+ 
+@@ -290,14 +295,26 @@
+ 
+         case let .screenshot(screenshot):
+             let image = try decode(screenshot)
+-            let orientation: ScreenOrientation =
+-                screenshot.pixelSize.height >= screenshot.pixelSize.width
+-                    ? .portrait
+-                    : .landscapeLeft
++            let orientation: ScreenOrientation
++            let nativePixels: PixelSize
++            if let displayGeometry {
++                orientation = displayGeometry.orientation
++                nativePixels = displayGeometry.pixelSize
++                guard screenshot.pixelSize == orientation.orientedSize(for: nativePixels) else {
++                    return
++                }
++            } else if screenshot.pixelSize.width > screenshot.pixelSize.height {
++                // Standalone screenshots have no input geometry.
++                orientation = .landscapeLeft
++                nativePixels = PixelSize(width: screenshot.pixelSize.height, height: screenshot.pixelSize.width)
++            } else {
++                orientation = .portrait
++                nativePixels = screenshot.pixelSize
++            }
+             let metadata = ScreenshotMetadata(
+                 generation: generation,
+                 receivedAt: now(),
+-                pixelSize: screenshot.pixelSize,
++                pixelSize: nativePixels,
+                 orientation: orientation
+             )
+             frameContinuation.yield(RemoteDisplayFrame(
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/NativeSessionLifecycle.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/NativeSessionLifecycle.swift
+@@ -22,6 +22,8 @@
+     case failed(NativeSessionFailure)
+     /// The authenticated remote HID service is ready for ordered input.
+     case inputReady
++    /// PNG capture temporarily lost trusted touch geometry.
++    case inputSuspended
+     case pairingCode(PairingCode)
+     case pairingListenerReady(port: UInt16)
+     case pairRecordCommitted(
+@@ -53,6 +55,8 @@
+             "failed"
+         case .inputReady:
+             "input-ready"
++        case .inputSuspended:
++            "input-suspended"
+         case .pairingCode:
+             "pairing-code"
+         case .pairingListenerReady:
+--- a/Packages/DeviceHubKit/Sources/DeviceHubTransport/PairingOperation.swift
++++ b/Packages/DeviceHubKit/Sources/DeviceHubTransport/PairingOperation.swift
+@@ -258,6 +258,7 @@
+         case .displayFirstFrame,
+              .displayGeometry,
+              .inputReady,
++             .inputSuspended,
+              .rsdReady,
+              .screenshot:
+             throw DeviceHubError.secureConnectionFailed
+--- a/Sources/DeviceHubLive/DeviceHubNativeEventDecoder.swift
++++ b/Sources/DeviceHubLive/DeviceHubNativeEventDecoder.swift
+@@ -193,6 +193,9 @@
+ 
+         case DH_EVENT_INPUT_READY:
+             return .event(.inputReady)
++
++        case DH_EVENT_INPUT_SUSPENDED:
++            return .event(.inputSuspended)
+ 
+         case DH_EVENT_DISPLAY_GEOMETRY:
+             return try .event(

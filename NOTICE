@@ -1,0 +1,11 @@
+cell-use
+Copyright 2026 Raynan Wuyep and cell-use contributors.
+
+Original project code is licensed under the Apache License, Version 2.0.
+Third-party components retain their own licenses and copyright notices.
+See THIRD_PARTY_NOTICES.md and Licenses/.
+
+Skydive iOS client: JuanQuenga and its contributors (github.com/JuanQuenga/skydive-ios).
+Simplified Chinese localization / external loopback: wznyun and contributors (github.com/wznyun/skydive-ios).
+iPad adaptation and further modifications: rubtuk and contributors, 2026.
+Public snapshot uses independently drawn geometric artwork in place of third-party artwork.
