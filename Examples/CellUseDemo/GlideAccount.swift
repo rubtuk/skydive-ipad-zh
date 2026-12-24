@@ -1,6 +1,6 @@
-// Modified for the rubtuk iPadOS adaptation (2026); see MODIFICATIONS.md.
 import Foundation
 import Security
+// Modified for the rubtuk iPadOS adaptation (2026); see MODIFICATIONS.md.
 
 struct GlideError: LocalizedError {
     let message: String
