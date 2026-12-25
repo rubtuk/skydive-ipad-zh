@@ -6,7 +6,13 @@
 
 将原本面向 iPhone 的 Skydive iOS 社区客户端适配到 iPad，提供简体中文界面、语音会话、可见屏幕控制及本地诊断。仅支持用户本人已授权、已配对的设备和具备相应服务权限的账户。
 
-[📦 下载发行版](https://github.com/rubtuk/skydive-ipad-zh/releases) · [🛠️ 使用方式](#usage) · [🔀 改动说明](#相比上游的主要改动) · [📖 真机验收](Docs/iPad-ZH.md)
+## 📦 当前公测版：0.30.0 (90)
+
+**[⬇️ 直接下载 IPA（ARM64，9.74 MB）](https://github.com/rubtuk/skydive-ipad-zh/releases/download/v0.30.0-ipad.90/Skydive-iPad-ZH-90-public.ipa)** · [SHA-256 校验文件](https://github.com/rubtuk/skydive-ipad-zh/releases/download/v0.30.0-ipad.90/SHA256SUMS.txt) · [版本发布记录](https://github.com/rubtuk/skydive-ipad-zh/releases/tag/v0.30.0-ipad.90)
+
+未签名 IPA，需自行签名；自动化回归测试已通过，仍处于公测阶段。请先阅读下方教程。
+
+[🛠️ 安装与使用教程](#usage) · [🔀 功能与改动](#相比上游的主要改动) · [📖 真机验收](Docs/iPad-ZH.md)
 
 > 本项目与 OpenAI、Apple、微信、Google 等无隶属或合作关系。不是官方 Skydive 应用。实验性功能可能随系统或服务变化而失效。本仓库提供源码；公开版不包含原 ChatGPT 应用的第三方图像、图标或个人 IPA。
 
@@ -42,7 +48,7 @@
 
 ### 1️⃣ 下载 IPA
 
-前往本项目的 [Releases（发行版）](https://github.com/rubtuk/skydive-ipad-zh/releases)，下载最新的 **未签名 iPad/iPhone IPA** 与 SHA-256 校验文件（[0.30.0 (90) 公测下载](https://github.com/rubtuk/skydive-ipad-zh/releases/tag/v0.30.0-ipad.90) 已通过完整自动化测试，仍需真机验证）。
+点击 [直接下载 0.30.0 (90) IPA](https://github.com/rubtuk/skydive-ipad-zh/releases/download/v0.30.0-ipad.90/Skydive-iPad-ZH-90-public.ipa) 与 [SHA-256 校验文件](https://github.com/rubtuk/skydive-ipad-zh/releases/download/v0.30.0-ipad.90/SHA256SUMS.txt)。无需另行打开 Releases；其他版本见 [Release 历史](https://github.com/rubtuk/skydive-ipad-zh/releases)。
 
 > 建议使用上述已实测的 iPad Pro（2024，M4）及 iPadOS 27.2.1；其他设备或版本未经实测，可能存在兼容性问题。需要具有 Skydive 服务权限的 ChatGPT 账户。仅有 Plus 订阅不保证一定具备该功能。
 
