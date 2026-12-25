@@ -2,6 +2,8 @@
 
 **非官方社区衍生项目 · iPadOS / iOS 27 · Swift 6 / SwiftUI / WebRTC / Rust**
 
+> **真机测试环境：iPad Pro（2024，M4）｜iPadOS 27.2.1。其他设备型号及 iOS / iPadOS 版本均未经本项目实测，兼容性不作保证。**
+
 将原本面向 iPhone 的 Skydive iOS 社区客户端适配到 iPad，提供简体中文界面、语音会话、可见屏幕控制及本地诊断。仅支持用户本人已授权、已配对的设备和具备相应服务权限的账户。
 
 [📦 下载发行版](https://github.com/rubtuk/skydive-ipad-zh/releases) · [🛠️ 使用方式](#usage) · [🔀 改动说明](#相比上游的主要改动) · [📖 真机验收](Docs/iPad-ZH.md)
@@ -32,7 +34,7 @@
 | 会话和诊断 | 最近回复、隐藏预览、可选会话摘要和用量，区分截图、服务、输入和连接问题 |
 | 构建和回归 | ARM64 Universal IPA，完整 Swift / Rust / iPad 模拟器 OCR / 几何、会话、隐私回归；Mac Vision 特定运行环境失败时严格执行模拟器回退 |
 
-这些是实现的变更，不代表所有设备与在线服务均验证通过。0.30.0 (90) 公开源码及独立绘制几何图标于 2026-12-25 完成 Mac mini M2 全套自动化验证（含 iPad A16 模拟器精确 OCR）；[公开公测 IPA](https://github.com/rubtuk/skydive-ipad-zh/releases/tag/v0.30.0-ipad.90) 已发布。真实 iPad 上的画中画、键盘、图片提交及转写仍需验收。
+这些是实现的变更，不代表所有设备与在线服务均验证通过。0.30.0 (90) 公开源码及独立绘制几何图标于 2026-12-25 完成 Mac mini M2 全套自动化验证（含 iPad A16 模拟器精确 OCR）；[公开公测 IPA](https://github.com/rubtuk/skydive-ipad-zh/releases/tag/v0.30.0-ipad.90) 已发布。上述真机环境不代表本公测包所有功能均已通过实机验收，画中画、键盘、图片提交及转写仍须逐项验证。
 
 <a id="usage"></a>
 
@@ -42,7 +44,7 @@
 
 前往本项目的 [Releases（发行版）](https://github.com/rubtuk/skydive-ipad-zh/releases)，下载最新的 **未签名 iPad/iPhone IPA** 与 SHA-256 校验文件（[0.30.0 (90) 公测下载](https://github.com/rubtuk/skydive-ipad-zh/releases/tag/v0.30.0-ipad.90) 已通过完整自动化测试，仍需真机验证）。
 
-> 需要实体 iPad 或 iPhone，系统为 iPadOS / iOS 27 或受支持的更新版本；并且需要具有 Skydive 服务权限的 ChatGPT 账户。仅有 Plus 订阅不保证一定具备该功能。
+> 建议使用上述已实测的 iPad Pro（2024，M4）及 iPadOS 27.2.1；其他设备或版本未经实测，可能存在兼容性问题。需要具有 Skydive 服务权限的 ChatGPT 账户。仅有 Plus 订阅不保证一定具备该功能。
 
 ### 2️⃣ 签名安装（二选一）
 
