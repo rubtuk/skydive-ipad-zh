@@ -32,7 +32,7 @@
 | 会话和诊断 | 最近回复、隐藏预览、可选会话摘要和用量，区分截图、服务、输入和连接问题 |
 | 构建和回归 | ARM64 Universal IPA，完整 Swift / Rust / iPad 模拟器 OCR / 几何、会话、隐私回归；Mac Vision 特定运行环境失败时严格执行模拟器回退 |
 
-这些是实现的变更，不代表所有设备与在线服务均验证通过。0.30.0 (90) 的原开发快照于 2026-12-25 完成 Mac 全套自动化验证；公开源码因替换第三方视觉资源与移除私人文档，尚未单独完成 Mac 再构建。真实 iPad 上的画中画、键盘、图片提交及转写仍需验收。
+这些是实现的变更，不代表所有设备与在线服务均验证通过。0.30.0 (90) 公开源码及独立绘制几何图标于 2026-12-25 完成 Mac mini M2 全套自动化验证（含 iPad A16 模拟器精确 OCR）；[公开公测 IPA](https://github.com/rubtuk/skydive-ipad-zh/releases/tag/v0.30.0-ipad.90) 已发布。真实 iPad 上的画中画、键盘、图片提交及转写仍需验收。
 
 <a id="usage"></a>
 
@@ -40,7 +40,7 @@
 
 ### 1️⃣ 下载 IPA
 
-前往本项目的 [Releases（发行版）](https://github.com/rubtuk/skydive-ipad-zh/releases)，下载最新的 **未签名 iPad/iPhone IPA** 与 SHA-256 校验文件（首次公开安装包正在构建，发布后以 Releases 中的实际文件为准）。
+前往本项目的 [Releases（发行版）](https://github.com/rubtuk/skydive-ipad-zh/releases)，下载最新的 **未签名 iPad/iPhone IPA** 与 SHA-256 校验文件（[0.30.0 (90) 公测下载](https://github.com/rubtuk/skydive-ipad-zh/releases/tag/v0.30.0-ipad.90) 已通过完整自动化测试，仍需真机验证）。
 
 > 需要实体 iPad 或 iPhone，系统为 iPadOS / iOS 27 或受支持的更新版本；并且需要具有 Skydive 服务权限的 ChatGPT 账户。仅有 Plus 订阅不保证一定具备该功能。
 
